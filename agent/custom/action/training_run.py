@@ -29,6 +29,7 @@ from custom.action.inventory_reporting import (
     _retry_wait,
     append_inventory_report,
     build_exchange_document,
+    configured_upload_token,
     inventory_recovery_hint,
     update_upload_status,
     upload_inventory_document,
@@ -122,7 +123,7 @@ class TrainingHub:
     def __init__(self, context: Context):
         node = context.get_node_data(AUTH_NODE_NAME) or {}
         config = node.get("attach") or {}
-        token = config.get("token")
+        token = configured_upload_token(config)
         if not isinstance(token, str) or token.strip() in ("", "{token}"):
             raise ValueError(TOKEN_REQUIRED_HINT)
         token = token.strip()
