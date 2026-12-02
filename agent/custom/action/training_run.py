@@ -8,8 +8,10 @@ from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime
 from http.client import HTTPException
+from ipaddress import IPv4Address, IPv4Network
 from pathlib import Path
 from urllib import error, request
+from urllib.parse import urlsplit
 
 from maa.agent.agent_server import AgentServer
 from maa.context import Context
@@ -31,6 +33,7 @@ from custom.action.inventory_reporting import (
     update_upload_status,
     upload_inventory_document,
 )
+from custom.action.paged_item_recognition import _parse_params
 from custom.action.toolbox_diagnostics_transport import MAX_RESPONSE, _NoRedirect, trusted_base
 from custom.action.training_sweep import (
     ELEMENT_GROUPS,
@@ -53,6 +56,10 @@ from utils.remote_file_sync import create_https_context
 RUN_PATH = "/open-api/operator/training-run"
 BATCH_PATH = f"{RUN_PATH}/batches"
 PENDING_DIR = REPO_ROOT / "debug" / "training-run"
+DEV_BASE_ENV = "MAAYUAN_YUANHUB_DEV_BASE_URL"
+DEV_NETWORKS = tuple(
+    IPv4Network(network) for network in ("127.0.0.0/8", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16")
+)
 CONFLICT_MESSAGES = {
     "run_changed": "YuanHub 历练计划已变更或停止",
     "batch_in_progress": "其他实例正在刷取或有待确认批次",
@@ -87,6 +94,30 @@ class HubError(RuntimeError):
         super().__init__(f"YuanHub {method} 请求未成功，{message}")
 
 
+def _development_base_url() -> str | None:
+    value = os.getenv(DEV_BASE_ENV)
+    if value is None:
+        return None
+    try:
+        parsed = urlsplit(value)
+        host, port = parsed.hostname, parsed.port
+        if (
+            parsed.scheme in ("http", "https")
+            and host is not None
+            and parsed.username is None and parsed.password is None
+            and not any(char in value for char in "?#\\")
+            and not any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in value)
+        ):
+            address = None if host == "localhost" else IPv4Address(host)
+            if address is None or any(address in network for network in DEV_NETWORKS):
+                origin = f"{parsed.scheme}://{host}" + (f":{port}" if port is not None else "")
+                return origin + parsed.path.rstrip("/")
+    except ValueError:
+        pass
+    logger.warning(f"忽略无效的 {DEV_BASE_ENV}，开发地址须为 localhost 或允许的本地 IPv4 HTTP(S) 地址")
+    return None
+
+
 class TrainingHub:
     def __init__(self, context: Context):
         node = context.get_node_data(AUTH_NODE_NAME) or {}
@@ -97,11 +128,19 @@ class TrainingHub:
         token = token.strip()
         if any(not 33 <= ord(char) <= 126 for char in token):
             raise ValueError("YuanHub 连接码格式无效，请重新复制")
-        base_url = config.get("base_url", DEFAULT_BASE_URL)
-        if not isinstance(base_url, str) or not trusted_base(base_url):
-            raise ValueError("YuanHub 历练仅支持受信任的 HTTPS 服务地址")
+        base_url = _development_base_url()
+        self.dev_key = None
+        handlers = [_NoRedirect(), request.HTTPSHandler(context=create_https_context())]
+        if base_url is not None:
+            self.dev_key = f"dev-{uuid.uuid5(uuid.NAMESPACE_URL, base_url).hex[:12]}"
+            handlers.append(request.ProxyHandler({}))
+            logger.info(f"正在使用开发地址 {base_url}")
+        else:
+            base_url = config.get("base_url", DEFAULT_BASE_URL)
+            if not isinstance(base_url, str) or not trusted_base(base_url):
+                raise ValueError("YuanHub 历练仅支持受信任的 HTTPS 服务地址")
         self.settings = UploadSettings(AUTO_UPLOAD_MODE, token, base_url.rstrip("/"))
-        self.opener = request.build_opener(_NoRedirect(), request.HTTPSHandler(context=create_https_context()))
+        self.opener = request.build_opener(*handlers)
 
     def call(self, method: str, path: str, body: dict | None = None):
         req = request.Request(
@@ -157,7 +196,7 @@ class TrainingHub:
 
 
 @contextmanager
-def _instance_journal(context: Context):
+def _instance_journal(context: Context, dev_key: str | None):
     device = context.tasker.controller.uuid
     if not device:
         raise ValueError("无法识别当前游戏设备，请连接本实例设备后重试")
@@ -176,7 +215,9 @@ def _instance_journal(context: Context):
                 fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except OSError:
             raise RuntimeError("这个游戏设备已有 MaaYuan 历练任务在运行") from None
-        yield instance_id, PENDING_DIR / f"{instance_id}.json"
+        journal_dir = PENDING_DIR / dev_key if dev_key else PENDING_DIR
+        journal_dir.mkdir(exist_ok=True)
+        yield instance_id, journal_dir / f"{instance_id}.json"
 
 
 def _save_pending(path: Path, pending: dict) -> None:
@@ -238,7 +279,8 @@ def _send_result(hub: TrainingHub, path: Path, pending: dict) -> bool:
         logger.warning("YuanHub 已有不同的批次结果，请在网页核对")
 
     if result["status"] == "completed":
-        report_path = REPO_ROOT / f"DailyRewards-历练-{pending['account_id']}-{claim['instance_id'][:8]}.txt"
+        suffix = f"-{hub.dev_key}" if hub.dev_key else ""
+        report_path = REPO_ROOT / f"DailyRewards-历练-{pending['account_id']}-{claim['instance_id'][:8]}{suffix}.txt"
         document = pending["inventory"]
         append_inventory_report(report_path, document, "等待自动上报", skip_existing=True)
         try:
@@ -285,7 +327,9 @@ def _recover_pending(hub: TrainingHub, path: Path, instance_id: str, account_id:
     return _send_result(hub, path, pending)
 
 
-def _execute_plan(context: Context, hub: TrainingHub, path: Path, instance_id: str, account_id: str) -> None:
+def _execute_plan(
+    context: Context, hub: TrainingHub, path: Path, instance_id: str, account_id: str, *, dry_run: bool,
+) -> None:
     response = hub.call("GET", RUN_PATH)
     data = response.get("data") if isinstance(response, dict) else None
     if not isinstance(data, dict):
@@ -352,14 +396,27 @@ def _execute_plan(context: Context, hub: TrainingHub, path: Path, instance_id: s
         _claim_pending(hub, path, body)
         pending["phase"] = "claimed"
         _save_pending(path, pending)
+        if dry_run:
+            logger.info(f"【演练】已领取{stage.label} {runs} 次，正在核对扫荡按钮")
 
         try:
             start_box = prepare_training_sweep(context, stage, available, runs)
         except SweepError:
+            if dry_run and context.tasker.stopping:
+                return
             _save_result(path, pending, "not_started", 0)
             if _send_result(hub, path, pending):
                 raise
             return
+        if dry_run:
+            if context.tasker.stopping:
+                return
+            _save_result(path, pending, "not_started", 0)
+            if not _send_result(hub, path, pending):
+                return
+            logger.info(f"【演练】{stage.label}已确认 {runs} 次和开始扫荡按钮，已归还批次")
+            continue
+
         pending["phase"] = "sweep_clicked"
         _save_pending(path, pending)
         try:
@@ -396,11 +453,16 @@ def _execute_plan(context: Context, hub: TrainingHub, path: Path, instance_id: s
 class YuanHubTrainingRun(CustomAction):
     def run(self, context: Context, argv: CustomAction.RunArg) -> CustomAction.RunResult:
         try:
+            dry_run = _parse_params(argv.custom_action_param).get("dry_run", False)
+            if not isinstance(dry_run, bool):
+                raise ValueError("只演练、不扫荡的选项值无效")
+            if dry_run:
+                logger.info("【演练】将检查计划和扫荡按钮，归还本次领取的批次")
             hub = TrainingHub(context)
-            with _instance_journal(context) as (instance_id, path):
+            with _instance_journal(context, hub.dev_key) as (instance_id, path):
                 account = _parse_bound_account(json.dumps(hub.call("GET", ACCOUNT_PATH)))
                 if _recover_pending(hub, path, instance_id, account.id):
-                    _execute_plan(context, hub, path, instance_id, account.id)
+                    _execute_plan(context, hub, path, instance_id, account.id, dry_run=dry_run)
             return CustomAction.RunResult(success=True)
         except (ValueError, RuntimeError, OSError) as exc:
             logger.warning(f"YuanHub 历练任务已结束，{exc}")
