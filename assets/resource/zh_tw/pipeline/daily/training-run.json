@@ -1,0 +1,16 @@
+{
+  "按YuanHub储备刷历练启动": {
+    "action": {
+      "type": "Custom",
+      "param": { "custom_action": "YuanHubTrainingRun" }
+    }
+  },
+  "YuanHub历练-返回材料关卡": {
+    "timeout": 10000,
+    "next": ["[JumpBack]退出popup", "[JumpBack]退出关卡扫荡popup", "已在界面-历练", "[JumpBack]返回上级界面2"]
+  },
+  "YuanHub历练-等待扫荡结果": {
+    "timeout": 10000,
+    "next": ["体力不足check", "历练次数不足check", "历练扫荡-固定奖励上报"]
+  }
+}

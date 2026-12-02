@@ -272,6 +272,12 @@
       "option": ["修为历练类别", "修为历练级别", "修为历练次数"]
     },
     {
+      "name": "📋 按 YuanHub 储备刷历练",
+      "entry": "按YuanHub储备刷历练启动",
+      "default_check": false,
+      "description": "先在 YuanHub「培养储备」生成并启动执行计划，再在本实例主界面填写连接码。连接码需有储备历练执行和库存写入权限，并绑定当前游戏账号。任务扫荡计划中的经验、风火、地水和阴阳历练，每批回报完成次数及固定奖励。若提示结果待确认，请在「培养储备」核对后再运行。"
+    },
+    {
       "name": "🗡 白鹄扫荡",
       "entry": "白鹄扫荡启动",
       "default_check": true
@@ -3442,7 +3448,8 @@
                   "cuishan",
                   "jinsishan",
                   "yushan",
-                  "xianmenshan"
+                  "xianmenshan",
+                  "beihuifengshan"
                 ]
               }
             }
@@ -3462,7 +3469,8 @@
                   "qingjiu",
                   "baimozhijiu",
                   "lingshanquan",
-                  "bawanglei"
+                  "bawanglei",
+                  "mulanzhuilu"
                 ]
               }
             }
@@ -3482,7 +3490,8 @@
                   "liubojing",
                   "liujinjing",
                   "baoshijing",
-                  "shuijing"
+                  "shuijing",
+                  "xinghanjing"
                 ]
               }
             }
@@ -3505,7 +3514,7 @@
             },
             "历练奖励配置": {
               "attach": {
-                "reward_counts": [30, 20, 0, 0, 0]
+                "reward_counts": [30, 20, 0, 0, 0, 0]
               }
             }
           }
@@ -3522,7 +3531,7 @@
             },
             "历练奖励配置": {
               "attach": {
-                "reward_counts": [0, 40, 30, 0, 0]
+                "reward_counts": [0, 40, 30, 0, 0, 0]
               }
             }
           }
@@ -3539,7 +3548,7 @@
             },
             "历练奖励配置": {
               "attach": {
-                "reward_counts": [0, 0, 45, 35, 0]
+                "reward_counts": [0, 0, 45, 35, 0, 0]
               }
             }
           }
@@ -3556,7 +3565,7 @@
             },
             "历练奖励配置": {
               "attach": {
-                "reward_counts": [0, 0, 0, 45, 35]
+                "reward_counts": [0, 0, 0, 45, 35, 0]
               }
             }
           }
@@ -3574,7 +3583,7 @@
             },
             "历练奖励配置": {
               "attach": {
-                "reward_counts": [0, 0, 0, 50, 40]
+                "reward_counts": [0, 0, 0, 50, 40, 0]
               }
             }
           }
@@ -3591,7 +3600,7 @@
             },
             "历练奖励配置": {
               "attach": {
-                "reward_counts": [0, 0, 0, 55, 40]
+                "reward_counts": [0, 0, 0, 0, 55, 40]
               }
             }
           }
@@ -3608,7 +3617,7 @@
             },
             "历练奖励配置": {
               "attach": {
-                "reward_counts": [0, 0, 0, 60, 45]
+                "reward_counts": [0, 0, 0, 0, 60, 45]
               }
             }
           }

@@ -509,7 +509,9 @@ def build_exchange_document(
     return document
 
 
-def append_inventory_report(path: Path, document: dict, upload_status: str) -> None:
+def append_inventory_report(
+    path: Path, document: dict, upload_status: str, *, skip_existing: bool = False,
+) -> None:
     records = document["records"]
     if not records:
         raise ValueError("库存交换文档不包含记录")
@@ -556,6 +558,11 @@ def append_inventory_report(path: Path, document: dict, upload_status: str) -> N
 
     path.parent.mkdir(parents=True, exist_ok=True)
     with _REPORT_LOCK:
+        if skip_existing and path.exists():
+            marker = f"{MACHINE_MARKER}{reference_json}"
+            with path.open(encoding="utf-8-sig") as existing:
+                if any(line.rstrip("\r\n") == marker for line in existing):
+                    return
         with path.open("ab") as file:
             if file.tell() == 0:
                 file.write(codecs.BOM_UTF8)
@@ -608,6 +615,8 @@ def upload_inventory_document(
     settings: UploadSettings,
     timeout_seconds: float = 10.0,
     max_attempts: int = 3,
+    *,
+    opener: Any = None,
 ) -> UploadResult:
     if settings.mode != AUTO_UPLOAD_MODE:
         raise ValueError("仅自动上报模式可以调用上传接口")
@@ -631,9 +640,10 @@ def upload_inventory_document(
         method="POST",
     )
 
+    open_request = opener.open if opener is not None else urllib_request.urlopen
     for attempt in range(max_attempts):
         try:
-            with urllib_request.urlopen(request, timeout=timeout_seconds) as response:
+            with open_request(request, timeout=timeout_seconds) as response:
                 status_code = int(getattr(response, "status", response.getcode()))
                 response_body = response.read().decode("utf-8", errors="replace")
             if 200 <= status_code < 300:
