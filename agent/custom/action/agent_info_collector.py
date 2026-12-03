@@ -1921,10 +1921,8 @@ class _AgentInfoReader:
         return label if fallback_to_last else ""
 
     def _scan_disc_config(self, operator: Optional[dict], comparison: Optional[dict] = None) -> dict:
-        image = self._require_page("disc")
-        if image is None:
-            return {"available": False, "slots": []}
         label = self._read_disc_label_stable(fallback_to_last=True)
+        image = self._require_page("disc")
         cells = self._roi_config["disc_cells"]
         left = min(roi[0] for _, roi in cells)
         top = min(roi[1] for _, roi in cells)
