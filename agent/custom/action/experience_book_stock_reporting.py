@@ -13,10 +13,11 @@ from maa.custom_action import CustomAction
 
 from custom.action.inventory_reporting import (
     AUTO_UPLOAD_MODE,
-    DAILY_TOKEN_REQUIRED_HINT,
     LOCAL_ONLY_MODE,
+    UploadPreparation,
     append_inventory_report,
     build_exchange_document,
+    prepare_upload,
     read_upload_settings,
     update_upload_status,
     upload_inventory_document,
@@ -114,12 +115,16 @@ def _save_and_upload_stock_snapshot(
     context: Context,
     params: dict,
     counts: dict[str, int],
+    *,
+    prepared: UploadPreparation | None = None,
 ) -> Path:
-    upload_settings = read_upload_settings(context, DAILY_TOKEN_REQUIRED_HINT)
+    if prepared is None:
+        prepared = prepare_upload(read_upload_settings(context))
+    upload_settings = prepared.settings
     bound_account, report_path = _resolve_inventory_report_context(
         params,
         EXPERIENCE_BOOK_SNAPSHOT,
-        upload_settings,
+        prepared,
     )
     timestamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
     document = build_exchange_document(
@@ -195,8 +200,10 @@ class ExperienceBookStockReporting(CustomAction):
             return CustomAction.RunResult(success=False)
 
         controller = context.tasker.controller
+        prepared = None
         before: dict[str, int] | None = None
         try:
+            prepared = prepare_upload(read_upload_settings(context))
             image = controller.post_screencap().wait().get()
             before = recognize_experience_book_counts(image, params)
         except Exception as exc:
@@ -216,7 +223,7 @@ class ExperienceBookStockReporting(CustomAction):
             logger.warning(f"密探升级点击已提交，但等待动作完成失败: {exc}")
             return CustomAction.RunResult(success=True)
 
-        if before is None:
+        if before is None or prepared is None:
             return CustomAction.RunResult(success=True)
 
         try:
@@ -234,7 +241,7 @@ class ExperienceBookStockReporting(CustomAction):
                 )
                 return CustomAction.RunResult(success=True)
 
-            report_path = _save_and_upload_stock_snapshot(context, params, after)
+            report_path = _save_and_upload_stock_snapshot(context, params, after, prepared=prepared)
             logger.info(
                 "【广陵库房】密探升级后的经验书库存已记录："
                 f"before={before}, after={after}, report={report_path}"

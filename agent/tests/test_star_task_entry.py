@@ -15,6 +15,7 @@ sys.path.insert(0, str(ROOT / 'agent'))
 
 from custom.action import star_full_local_ocr_shadow as module
 from custom.action import star_inventory_sync as sync
+from custom.action.inventory_reporting import BoundAccount, UploadPreparation, UploadSettings
 from custom.action.star_full_local_ocr_shadow import FullShadowSession
 from star_ocr_golden import golden
 from utils import star_backpack_navigation as nav
@@ -22,6 +23,8 @@ from utils import star_local_ocr_shadow as core
 from utils.star_local_ocr_shadow import PACKAGED_RUNTIME
 from utils.star_local_ocr_shadow import Recognizer
 
+PREPARED = UploadPreparation(UploadSettings("自动上报", "test-code", "https://sync.invalid"),
+                             BoundAccount("test", "test"))
 
 class TaskEntryTests(unittest.TestCase):
     def test_one_toolbox_entry_preserves_other_cases_and_connection_definition(self):
@@ -35,7 +38,7 @@ class TaskEntryTests(unittest.TestCase):
         self.assertNotIn('同步星石至YuanHub',current['option'])
         toolbox = [t for t in current['task'] if t.get('entry')=='百宝箱启动']
         self.assertEqual(len(toolbox),1)
-        self.assertEqual(toolbox[0]['option'],['百宝箱-模式','本任务使用其他连接码'])
+        self.assertEqual(toolbox[0]['option'],['百宝箱-模式','同步账号'])
         self.assertFalse(any(t.get('entry')=='星石本地OCR-完整背包' for t in current['task']))
     def test_formal_action_keeps_parameters_and_feedback_channels(self):
         resources = ROOT/'assets/resource'
@@ -72,7 +75,7 @@ class TaskEntryTests(unittest.TestCase):
         class Context:pass
         with tempfile.TemporaryDirectory() as directory:
             root=Path(directory)
-            with patch.object(sync,'REPO',root),patch.object(sync,'Context',Context),patch.object(sync.Library,'is_agent_server',return_value=True),patch.object(sync,'FullShadowSession') as scan,patch.object(sync,'sync_saved_inventory') as send,patch.object(sync.logger,'error') as log:
+            with patch.object(sync,'REPO',root),patch.object(sync,'Context',Context),patch.object(sync.Library,'is_agent_server',return_value=True),patch.object(sync,'_prepare_sync',return_value=PREPARED),patch.object(sync,'FullShadowSession') as scan,patch.object(sync,'sync_saved_inventory') as send,patch.object(sync.logger,'error') as log:
                 scan.return_value.execute.return_value=False
                 self.assertFalse(sync.StarInventorySync().run(Context(),SimpleNamespace(custom_action_param='{"output":".","shadow":true}')))
                 send.assert_not_called();self.assertFalse((root/'latest.json').exists())
@@ -83,7 +86,8 @@ class TaskEntryTests(unittest.TestCase):
             root=Path(directory);batch=root/'saved';batch.mkdir()
             (root/'latest.json').write_text(json.dumps({'directory':'saved','outcome':'cloud_sync_failed'}),encoding='utf-8')
             (batch/'inventory.json').write_text(json.dumps({'sections':{'main':{'items':[{}]},'support':{'items':[{}]}},'bag':{'capacity':270}}),encoding='utf-8')
-            with patch.object(sync,'REPO',root),patch.object(sync,'Context',Context),patch.object(sync.Library,'is_agent_server',return_value=True),patch.object(sync,'FullShadowSession') as scan,patch.object(sync,'sync_saved_inventory',return_value={'success':True}),patch.object(sync.logger,'info') as log:
+            (batch/'sync-binding.json').write_text(json.dumps({'account_id':'test','base_url':PREPARED.settings.base_url}),encoding='utf-8')
+            with patch.object(sync,'REPO',root),patch.object(sync,'Context',Context),patch.object(sync.Library,'is_agent_server',return_value=True),patch.object(sync,'_prepare_sync',return_value=PREPARED),patch.object(sync,'FullShadowSession') as scan,patch.object(sync,'sync_saved_inventory',return_value={'success':True}),patch.object(sync.logger,'info') as log:
                 self.assertTrue(sync.StarInventorySync().run(Context(),SimpleNamespace(custom_action_param='{"output":".","shadow":true}')))
                 scan.assert_not_called();self.assertEqual(json.loads((root/'latest.json').read_text(encoding='utf-8'))['outcome'],'synced')
                 self.assertIn('主星1颗，辅星1颗，背包2/270',log.call_args.args[0])

@@ -7,7 +7,7 @@ import math
 import re
 from urllib.error import HTTPError, URLError
 
-from custom.action.inventory_reporting import read_upload_settings, resolve_token
+from custom.action.inventory_reporting import AUTO_UPLOAD_MODE, prepare_upload, read_upload_settings
 from custom.action.toolbox_diagnostics import (
     ROOT, DiagnosticSession, _STAR_WORKER, boundary, encode_manifest,
 )
@@ -301,7 +301,7 @@ class StarDiagnosticSession(DiagnosticSession):
 
 
 @boundary
-def start_star_diagnostics(context, params):
+def start_star_diagnostics(context, params, prepared=None):
     node = context.get_node_data('星石本地OCR-完整背包')
     attach = node.get('attach', {}) if isinstance(node, dict) else {}
     if attach.get('star_scan_diagnostics', 'images') != 'images':
@@ -309,8 +309,11 @@ def start_star_diagnostics(context, params):
         return None
     if getattr(context, 'stop', False) is True or context.tasker.stopping:
         return None
-    settings = read_upload_settings(context)
-    token = resolve_token(settings.token)
-    if not token or not trusted_base(settings.base_url):
+    if prepared is None:
+        prepared = prepare_upload(read_upload_settings(context, force_sync=True))
+    settings, account = prepared.settings, prepared.account
+    if settings.mode != AUTO_UPLOAD_MODE or not settings.token or not trusted_base(settings.base_url):
         return None
-    return StarDiagnosticSession(token, settings.base_url, params.get('resource', attach.get('resource')))
+    session = StarDiagnosticSession(settings.token, settings.base_url, params.get('resource', attach.get('resource')))
+    session.protect(settings.note, account.name if account else None, account.id if account else None)
+    return session

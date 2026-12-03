@@ -103,7 +103,7 @@ class InventorySyncTests(unittest.TestCase):
                 status='synced', scan_id=payload['scan_id'], account_id='test', generation=1,
             ))).encode('utf-8'))
 
-        settings = UploadSettings('仅保存到本地', 'secret-test-token', 'https://sync.invalid')
+        settings = UploadSettings('自动上报', 'secret-test-token', 'https://sync.invalid')
         with (tempfile.TemporaryDirectory() as directory,
               patch.object(sync, 'read_upload_settings', return_value=settings),
               patch.object(sync, 'get_bound_account', return_value=BoundAccount('test', 'test')),
@@ -191,7 +191,7 @@ class DiagnosticsRetentionTests(unittest.TestCase):
                       patch.object(sync.Library,'is_agent_server',return_value=True),
                       patch.object(sync,'FullShadowSession',return_value=scanner),
                       patch.object(sync,'start_star_diagnostics',return_value=None),
-                      patch.object(sync,'read_upload_settings',return_value=UploadSettings('仅保存到本地','test','https://sync.invalid')),
+                      patch.object(sync,'read_upload_settings',return_value=UploadSettings('自动上报','test','https://sync.invalid')),
                       patch.object(sync,'get_bound_account',return_value=BoundAccount('test','test')),
                       patch.object(sync,'post_inventory',side_effect=send) as post):
                     self.assertEqual(sync.StarInventorySync().run(
@@ -227,7 +227,7 @@ class ExperienceRequestTests(unittest.TestCase):
       ('cropped', [], (None, None, None), 'experience_viewport_cropped'),
       ('unavailable', [], (None, None, None), 'experience_scan_failed'),
   )
-  settings = UploadSettings('仅保存到本地', 'test-token', 'https://sync.invalid')
+  settings = UploadSettings('自动上报', 'test-token', 'https://sync.invalid')
   image = np.zeros((1280, 720, 3), np.uint8)
   for label, values, counts, warning in cases:
    with self.subTest(label=label), tempfile.TemporaryDirectory() as name:
@@ -340,7 +340,7 @@ class ReceiptSafetyTests(unittest.TestCase):
         self.assertNotIn('receipt', result)
 
     def test_http_rejection_does_not_log_sensitive_response_text(self):
-        settings = UploadSettings('仅保存到本地', 'test-token', 'https://sync.invalid')
+        settings = UploadSettings('自动上报', 'test-token', 'https://sync.invalid')
         sensitive = 'private-response-marker'
         body = json.dumps({'error': {'code': sensitive, 'message': sensitive}}).encode()
         rejection = HTTPError('https://sync.invalid', 422, sensitive, {}, BytesIO(body))
@@ -356,6 +356,9 @@ class ReceiptSafetyTests(unittest.TestCase):
             batch = root / 'saved'
             batch.mkdir()
             (batch/'inventory.json').write_text(json.dumps(local_inventory()), encoding='utf-8')
+            (batch/'sync-binding.json').write_text(json.dumps({
+                'account_id': 'test', 'base_url': settings.base_url,
+            }), encoding='utf-8')
             (root/'latest.json').write_text(json.dumps({'directory': 'saved',
                 'outcome': 'cloud_sync_pending'}), encoding='utf-8')
             opener.return_value.open.side_effect = rejection

@@ -36,13 +36,6 @@ PRIVATE = [TOKEN, r"C:\Users\alice", "测试账号", "acc_private", "alice@examp
 
 class DiagnosticTests(unittest.TestCase):
     def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        token_store = patch.object(
-            inventory_reporting, "TOKEN_STORE_PATH", Path(directory.name) / "yuanhub_connection.json"
-        )
-        token_store.start()
-        self.addCleanup(token_store.stop)
         self.worker = Mock()
         self.worker.configure.return_value = 1
         self.guard = patch.object(diagnostics, "_WORKER", self.worker)

@@ -314,6 +314,10 @@ def agent():
 
         import custom
 
+        if os.environ.get("MFA_YUANHUB_STDIN") == "1":
+            from custom.action.inventory_reporting import start_runtime_auth
+
+            start_runtime_auth()
         Toolkit.init_option("./")
 
         socket_id = sys.argv[-1]

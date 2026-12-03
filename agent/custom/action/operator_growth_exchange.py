@@ -20,6 +20,7 @@ from urllib import error as urllib_error
 from urllib import request as urllib_request
 from urllib.parse import urlparse
 
+from custom.action.inventory_reporting import TOKEN_REQUIRED_HINT
 from utils import logger
 
 REPO_ROOT = Path(__file__).resolve().parents[3]
@@ -585,7 +586,7 @@ def upload_response_verified(payload):
 
 def _api_call(document: dict[str, Any], base_url: str, token: str, path: str, timeout: float = 15.0) -> dict[str, Any]:
     if not token:
-        raise ValueError("密探自动上报需要 Token")
+        raise ValueError(TOKEN_REQUIRED_HINT)
     url = base_url.rstrip("/") + path
     request = urllib_request.Request(url, data=json.dumps(document, ensure_ascii=False).encode("utf-8"), headers={"Accept": "application/json", "Content-Type": "application/json", "Authorization": f"Bearer {token}", "User-Agent": "MaaYuan-OperatorGrowth/3"}, method="POST")
     # Scan commit deduplicates identical payloads by user/account/record_id; keep this request frozen.
@@ -601,7 +602,7 @@ def _api_call(document: dict[str, Any], base_url: str, token: str, path: str, ti
             raise ExchangeApiError(f"HTTP {exc.code}: {_redact(body, token)[:500]}", "upload_http_failed") from exc
         except (urllib_error.URLError, TimeoutError, OSError) as exc:
             if attempt:
-                raise ExchangeApiError(f"网络连接失败: {getattr(exc, 'reason', exc)}", "upload_network_failed") from exc
+                raise ExchangeApiError("网络连接失败", "upload_network_failed") from exc
             logger.bind(console=False).warning(f"YuanHub 上传传输失败，2 秒后重试一次 path={path!r}, error_type={type(exc).__name__}")
             time.sleep(2)
     if not 200 <= status < 300:
@@ -628,7 +629,7 @@ def _redact(value: str, token: str) -> str:
 def read_growth_states(base_url: str, token: str, account_id: str, timeout: float = 15.0) -> dict[str, str]:
     """Read annotations including discarded; active_only still matches active exactly."""
     if not token:
-        raise ValueError("读取 YuanHub 养成状态需要连接码")
+        raise ValueError(TOKEN_REQUIRED_HINT)
     request = urllib_request.Request(
         base_url.rstrip("/") + ANNOTATIONS_PATH,
         headers={"Accept": "application/json", "Authorization": f"Bearer {token}"},

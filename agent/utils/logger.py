@@ -45,6 +45,7 @@ def setup_logger(log_dir="debug/custom", console_level="INFO"):
         colorize=True,
         level=console_level,
         filter=format_level,
+        diagnose=False,
     )
     _logger.add(
         f"{log_dir}/{{time:YYYY-MM-DD}}.log",
@@ -56,7 +57,7 @@ def setup_logger(log_dir="debug/custom", console_level="INFO"):
         encoding="utf-8",
         enqueue=True,
         backtrace=True,  # 包含完整的异常回溯信息
-        diagnose=True,  # 包含变量值信息
+        diagnose=False,  # 异常帧局部变量可能包含 YuanHub 连接码和备注。
     )
     return _logger
 

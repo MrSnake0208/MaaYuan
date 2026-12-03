@@ -3,12 +3,11 @@ from __future__ import annotations
 import codecs
 import json
 import re
-import tempfile
+import sys
 import threading
 import time
-from dataclasses import dataclass, field
-from datetime import datetime, timezone
-from fnmatch import fnmatch
+from dataclasses import dataclass, field, replace
+from http.client import HTTPException
 from numbers import Integral
 from pathlib import Path
 from typing import Any
@@ -20,18 +19,20 @@ AUTH_NODE_NAME = "在线上传认证"
 AUTO_UPLOAD_MODE = "自动上报"
 LOCAL_ONLY_MODE = "仅保存到本地"
 DEFAULT_BASE_URL = "https://api-hub.maayuan.com"
-TOKEN_REQUIRED_HINT = "请在主界面『YuanHub 连接码』里填写；多开或双修时，可在任务里开启「本任务使用其他连接码」"
-DAILY_TOKEN_REQUIRED_HINT = TOKEN_REQUIRED_HINT
-TOKEN_STORE_PATH = Path(__file__).resolve().parents[3] / "config" / "yuanhub_connection.json"
+TOKEN_REQUIRED_HINT = "请在 MaaYuan 设置里添加 YuanHub 账号，再在实例或任务中选择"
+NO_ACCOUNT_HINT = "本实例未选择 YuanHub 账号（或已选不同步），本次不同步到 YuanHub。可在 MaaYuan 设置里添加账号并在实例中选择。"
+INVALID_ACCOUNT_HINT = "YuanHub 连接码已失效，本次不同步。请在 https://hub.maayuan.com/ 的「账号与连接码」重新复制连接码，再到 MaaYuan 设置中替换。"
 IMPORT_PATH = "/open-api/inventory/import"
 ACCOUNT_PATH = "/open-api/inventory/account"
 MACHINE_MARKER = "#@MaaYInventoryRefV2 "
 MAX_COUNT = 2_147_483_647
 ACCOUNT_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _REPORT_LOCK = threading.Lock()
-_ACCOUNT_CACHE_LOCK = threading.Lock()
-_ACCOUNT_CACHE_KEY: tuple[str, str] | None = None
-_ACCOUNT_CACHE_VALUE: BoundAccount | None = None
+_AUTH_CONDITION = threading.Condition()
+_AUTH_PAYLOAD: dict[str, str] = {}
+_PREFLIGHT_LOCK = threading.Lock()
+_PREFLIGHT_KEY: tuple[str, str] | None = None
+_PREFLIGHT_RESULT: UploadPreparation | None = None
 
 
 @dataclass(frozen=True)
@@ -40,6 +41,11 @@ class UploadSettings:
     token: str = field(repr=False)
     base_url: str
     report_filename: str | None = None
+    note: str = field(default="", repr=False)
+    task_override: bool = False
+    run_key: str = ""
+    auth_state: str = ""
+    expected_account_id: str = field(default="", repr=False)
 
 
 @dataclass(frozen=True)
@@ -48,6 +54,20 @@ class BoundAccount:
     name: str
     created_at: str | None = None
     updated_at: str | None = None
+    game: str = ""
+
+
+class AccountLookupError(RuntimeError):
+    def __init__(self, status_code: int | None, message: str):
+        super().__init__(message)
+        self.status_code = status_code
+
+
+@dataclass(frozen=True)
+class UploadPreparation:
+    settings: UploadSettings
+    account: BoundAccount | None = None
+    error: Exception | None = None
 
 
 @dataclass(frozen=True)
@@ -71,155 +91,75 @@ def inventory_recovery_hint(result: UploadResult) -> str:
     return f"网络或服务恢复后，可在 {entry} 中选择此 TXT 手动补传"
 
 
-def _load_remembered_token() -> str:
-    try:
-        payload = json.loads(TOKEN_STORE_PATH.read_text(encoding="utf-8"))
-    except (OSError, UnicodeError, ValueError):
-        return ""
-    token = payload.get("token") if isinstance(payload, dict) else None
-    return token.strip() if isinstance(token, str) else ""
-
-
-def _remember_token(token: str) -> None:
-    if _load_remembered_token() == token:
-        return
-    temporary = None
-    try:
-        TOKEN_STORE_PATH.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="w", encoding="utf-8", dir=TOKEN_STORE_PATH.parent,
-            prefix=f".{TOKEN_STORE_PATH.name}.", suffix=".tmp", delete=False,
-        ) as file:
-            temporary = Path(file.name)
-            json.dump(
-                {"token": token, "saved_at": datetime.now(timezone.utc).isoformat()},
-                file, ensure_ascii=False,
-            )
-        temporary.replace(TOKEN_STORE_PATH)
-    except (OSError, UnicodeError):
-        pass
-    finally:
-        if temporary is not None:
+def start_runtime_auth() -> None:
+    def receive() -> None:
+        global _AUTH_PAYLOAD
+        for line in sys.stdin.buffer:
             try:
-                temporary.unlink(missing_ok=True)
-            except OSError:
-                pass
-
-
-def _instance_ids_from_app_settings() -> set[str] | None:
-    # GUI 新建、删除实例时就会写入实例列表，还没保存过设置的新实例也能计入。
-    path = TOKEN_STORE_PATH.parent.parent / "appsettings.json"
-    try:
-        payload = json.loads(path.read_text(encoding="utf-8-sig"))
-    except FileNotFoundError:
-        return set()
-    except (OSError, UnicodeError, ValueError):
-        return None
-    ids = payload.get("Instances.List") if isinstance(payload, dict) else None
-    if not isinstance(ids, str):
-        return set()
-    return {item.strip().lower() for item in ids.split(",") if item.strip()}
-
-
-def _token_from_mfa_config() -> tuple[set[str], int] | None:
-    instance_ids = _instance_ids_from_app_settings()
-    if instance_ids is None:
-        return None
-    try:
-        paths = list(TOKEN_STORE_PATH.parent.iterdir())
-    except FileNotFoundError:
-        return set(), len(instance_ids)
-    except OSError:
-        return None
-
-    tokens: set[str] = set()
-
-    def collect(value: Any) -> None:
-        if isinstance(value, dict):
-            data = value.get("data")
-            if value.get("name") in ("连接码", "据点日常-连接码", "本任务连接码") and isinstance(data, dict):
-                token = data.get("token")
-                if isinstance(token, str) and token.strip():
-                    tokens.add(token.strip())
-            for child in value.values():
-                collect(child)
-        elif isinstance(value, list):
-            for child in value:
-                collect(child)
-
-    try:
-        for path in paths:
-            if not (fnmatch(path.name, "config.json") or fnmatch(path.name, "mfa_*.json")):
+                payload = json.loads(line)
+            except (ValueError, UnicodeError):
                 continue
-            if path.is_dir():
+            if not isinstance(payload, dict) or not all(
+                isinstance(payload.get(key), str) for key in ("id", "token", "note", "account_id")
+            ):
                 continue
-            payload = json.loads(path.read_text(encoding="utf-8-sig"))
-            if not isinstance(payload, (dict, list)):
-                return None
-            if isinstance(payload, dict):
-                for key in payload:
-                    match = re.fullmatch(r"(?:Instance|instance)\.([^.]+)\..+", key)
-                    if match:
-                        instance_ids.add(match[1].lower())
-            collect(payload)
-    except (OSError, UnicodeError, ValueError, RecursionError):
-        # 任一配置读不到，就无法确认连接码是否唯一。
-        return None
-    return tokens, len(instance_ids)
+            with _AUTH_CONDITION:
+                _AUTH_PAYLOAD = payload
+                _AUTH_CONDITION.notify_all()
+
+    threading.Thread(target=receive, name="YuanHub runtime auth", daemon=True).start()
 
 
-def resolve_token(token: str) -> str:
-    token = token.strip()
-    if token:
-        _remember_token(token)
-        return token
-    config = _token_from_mfa_config()
-    if config is None:
+def _usable_token(value: Any) -> str:
+    if not isinstance(value, str):
         return ""
-    tokens, instance_count = config
-    # 多开时配置里的码和记住的码都可能属于另一个实例，只能用本实例显式填写的码。
-    if len(tokens) > 1 or instance_count > 1:
+    value = value.strip()
+    if value in {"{token}", "{task_token}"} or value.startswith("yuanhub:"):
         return ""
-    if tokens:
-        token = next(iter(tokens))
-        _remember_token(token)
-        return token
-    return _load_remembered_token()
+    return value if all(33 <= ord(char) <= 126 for char in value) else ""
 
 
-def configured_upload_token(attach: dict[str, Any]) -> Any:
-    task_token = attach.get("task_token")
-    if isinstance(task_token, str) and task_token.strip() not in ("", "{token}"):
-        return task_token
-    return attach.get("token", "")
-
-
-def read_upload_settings(
-    context: Any, token_required_hint: str = TOKEN_REQUIRED_HINT,
-) -> UploadSettings:
+def read_upload_settings(context: Any, *, force_sync: bool = False) -> UploadSettings:
     try:
         node_data = context.get_node_data(AUTH_NODE_NAME)
     except Exception as exc:
-        raise RuntimeError(f"读取节点 {AUTH_NODE_NAME} 失败: {exc}") from exc
+        raise RuntimeError(f"读取节点 {AUTH_NODE_NAME} 失败（{type(exc).__name__}）") from None
     if not isinstance(node_data, dict):
         raise ValueError(f"未找到运行时节点: {AUTH_NODE_NAME}")
     attach = node_data.get("attach")
     if not isinstance(attach, dict):
         raise ValueError(f"节点 {AUTH_NODE_NAME} 缺少 attach 对象")
 
-    mode = str(attach.get("mode", "")).strip()
+    mode = AUTO_UPLOAD_MODE if force_sync else str(attach.get("mode", "")).strip()
     if mode not in {AUTO_UPLOAD_MODE, LOCAL_ONLY_MODE}:
         raise ValueError(
             f"{AUTH_NODE_NAME}.attach.mode 必须为 "
             f"{AUTO_UPLOAD_MODE} 或 {LOCAL_ONLY_MODE}"
         )
-    token = str(configured_upload_token(attach)).strip()
-    if mode == AUTO_UPLOAD_MODE:
-        token = resolve_token(token)
-        if not token:
-            raise ValueError(token_required_hint)
-
-    base_url = str(attach.get("base_url", DEFAULT_BASE_URL)).strip().rstrip("/")
+    run_key = attach.get("yuanhub_run", "")
+    state = attach.get("yuanhub_state", "")
+    expected_account_id = ""
+    if isinstance(run_key, str) and run_key:
+        # Only the per-process pipe may supply secrets for a new GUI task.
+        credentials = {}
+        if state == "selected" and mode == AUTO_UPLOAD_MODE:
+            with _AUTH_CONDITION:
+                if _AUTH_CONDITION.wait_for(lambda: _AUTH_PAYLOAD.get("id") == run_key, timeout=2.0):
+                    credentials = _AUTH_PAYLOAD
+        token = _usable_token(credentials.get("token"))
+        note = credentials.get("note", "")
+        expected_account_id = credentials.get("account_id", "")
+        task_override = attach.get("yuanhub_task_override") is True
+        base_url = DEFAULT_BASE_URL
+        if state == "selected" and not token:
+            state = "unavailable"
+    else:
+        run_key = ""
+        task_token = _usable_token(attach.get("task_token"))
+        task_override = bool(task_token)
+        token = task_token or _usable_token(attach.get("token"))
+        note = attach.get("task_token_note" if task_override else "token_note", "")
+        base_url = str(attach.get("base_url", DEFAULT_BASE_URL)).strip().rstrip("/")
     parsed = urlparse(base_url)
     if parsed.scheme not in {"http", "https"} or not parsed.netloc:
         raise ValueError(f"无效的库存服务 base_url: {base_url}")
@@ -232,6 +172,11 @@ def read_upload_settings(
         token=token,
         base_url=base_url,
         report_filename=report_filename,
+        note=note if isinstance(note, str) else "",
+        task_override=task_override,
+        run_key=run_key,
+        auth_state=state,
+        expected_account_id=expected_account_id,
     )
 
 
@@ -239,6 +184,8 @@ def get_bound_account(
     settings: UploadSettings,
     timeout_seconds: float = 10.0,
     max_attempts: int = 3,
+    *,
+    opener: Any = None,
 ) -> BoundAccount:
     if settings.mode != AUTO_UPLOAD_MODE or not settings.token:
         raise ValueError("只有配置 Token 的自动上报模式可以查询绑定账号")
@@ -247,66 +194,121 @@ def get_bound_account(
     if max_attempts < 1:
         raise ValueError("查询绑定账号尝试次数必须至少为 1")
 
-    cache_key = (settings.base_url, settings.token)
-    global _ACCOUNT_CACHE_KEY, _ACCOUNT_CACHE_VALUE
-    with _ACCOUNT_CACHE_LOCK:
-        if _ACCOUNT_CACHE_KEY == cache_key and _ACCOUNT_CACHE_VALUE is not None:
-            return _ACCOUNT_CACHE_VALUE
-
-        url = f"{settings.base_url}{ACCOUNT_PATH}"
-        request = urllib_request.Request(
-            url,
-            headers={
-                "Accept": "application/json",
-                "Authorization": f"Bearer {settings.token}",
-                "User-Agent": "MaaYuan-Inventory/2",
-            },
-            method="GET",
-        )
-        for attempt in range(max_attempts):
-            try:
-                with urllib_request.urlopen(
-                    request, timeout=timeout_seconds
-                ) as response:
-                    status_code = int(getattr(response, "status", response.getcode()))
-                    response_body = response.read().decode("utf-8", errors="replace")
+    url = f"{settings.base_url}{ACCOUNT_PATH}"
+    request = urllib_request.Request(
+        url,
+        headers={
+            "Accept": "application/json",
+            "Authorization": f"Bearer {settings.token}",
+            "User-Agent": "MaaYuan-Inventory/2",
+        },
+        method="GET",
+    )
+    open_request = opener.open if opener is not None else urllib_request.urlopen
+    for attempt in range(max_attempts):
+        status_code = None
+        try:
+            with open_request(request, timeout=timeout_seconds) as response:
+                status_code = int(getattr(response, "status", response.getcode()))
                 if 200 <= status_code < 300:
-                    account = _parse_bound_account(response_body)
-                    _ACCOUNT_CACHE_KEY = cache_key
-                    _ACCOUNT_CACHE_VALUE = account
-                    return account
-                if status_code >= 500 and attempt + 1 < max_attempts:
-                    _retry_wait(attempt)
-                    continue
-                raise RuntimeError(
-                    f"查询 Token 绑定账号失败：{_error_message(status_code, response_body)}"
-                )
-            except urllib_error.HTTPError as exc:
-                response_body = exc.read().decode("utf-8", errors="replace")
-                if exc.code >= 500 and attempt + 1 < max_attempts:
-                    _retry_wait(attempt)
-                    continue
-                raise RuntimeError(
-                    f"查询 Token 绑定账号失败：{_error_message(exc.code, response_body)}"
-                ) from exc
-            except (urllib_error.URLError, TimeoutError, OSError) as exc:
-                if attempt + 1 < max_attempts:
-                    _retry_wait(attempt)
-                    continue
-                reason = getattr(exc, "reason", exc)
-                raise RuntimeError(
-                    f"查询 Token 绑定账号失败：网络连接失败：{reason}"
-                ) from exc
+                    return _parse_bound_account(response.read().decode("utf-8", errors="replace"))
+        except urllib_error.HTTPError as exc:
+            status_code = exc.code
+            exc.close()
+        except (urllib_error.URLError, TimeoutError, OSError, HTTPException):
+            status_code = None
+        if (status_code is None or status_code >= 500) and attempt + 1 < max_attempts:
+            _retry_wait(attempt)
+            continue
+        message = "网络连接失败" if status_code is None else _error_message(status_code, "")
+        raise AccountLookupError(status_code, f"查询 YuanHub 绑定账号失败：{message}")
 
     raise RuntimeError("查询 Token 绑定账号重试循环异常结束")
+
+
+def prepare_upload(settings: UploadSettings, *, lookup=None, opener=None) -> UploadPreparation:
+    """Once per posted task, including all paged scans and rewards in that task."""
+    if settings.mode != AUTO_UPLOAD_MODE:
+        return UploadPreparation(settings)
+    global _PREFLIGHT_KEY, _PREFLIGHT_RESULT
+    key = (settings.run_key, settings.base_url) if settings.run_key else None
+    with _PREFLIGHT_LOCK:
+        if key is not None and key == _PREFLIGHT_KEY and _PREFLIGHT_RESULT is not None:
+            return _PREFLIGHT_RESULT
+        prepared = _check_upload_account(settings, lookup or get_bound_account, opener)
+        if key is not None:
+            _PREFLIGHT_KEY, _PREFLIGHT_RESULT = key, prepared
+        return prepared
+
+
+def _check_upload_account(settings: UploadSettings, lookup, opener) -> UploadPreparation:
+    from utils import logger
+
+    def publish(status: str, account: BoundAccount | None = None) -> None:
+        if settings.run_key:
+            update = {"run": settings.run_key, "status": status}
+            if account is not None:
+                update.update(id=account.id, name=account.name, game=account.game)
+            sys.stdout.write("mfa:yuanhub:verification:" + json.dumps(update, ensure_ascii=True) + "\n")
+            sys.stdout.flush()
+
+    def local() -> UploadPreparation:
+        return UploadPreparation(replace(settings, mode=LOCAL_ONLY_MODE, token=""))
+
+    if not settings.token:
+        message = {
+            "deleted": "账号已删除，请重新选择；本次不同步到 YuanHub。",
+            "unavailable": "未能读取所选 YuanHub 账号的连接码，本次不同步。请在 MaaYuan 设置中检查账号。",
+        }.get(settings.auth_state, NO_ACCOUNT_HINT)
+        logger.warning(message)
+        return local()
+
+    try:
+        if opener is None:
+            from custom.action.toolbox_diagnostics_transport import _NoRedirect
+
+            opener = urllib_request.build_opener(_NoRedirect())
+        account = lookup(settings, timeout_seconds=5, max_attempts=1, opener=opener)
+    except (RuntimeError, OSError, ValueError) as exc:
+        status_code = getattr(exc, "status_code", None)
+        if status_code == 401:
+            publish("invalid")
+            logger.warning(INVALID_ACCOUNT_HINT)
+            return local()
+        publish("unverified")
+        reason = "网络或服务暂不可用" if status_code is None else f"服务返回 HTTP {status_code}"
+        logger.warning(f"YuanHub 账号暂未核验（{reason}），按任务原有流程继续处理。")
+        return UploadPreparation(settings, error=exc)
+
+    if settings.expected_account_id and account.id != settings.expected_account_id:
+        publish("unverified")
+        logger.warning("连接码返回的 YuanHub 账号与所选账号不一致，本次不同步。请重新添加账号。")
+        return local()
+
+    publish("valid", account)
+    # The private console line is handled by the GUI without going to a file or telemetry.
+    def clean(value: str) -> str:
+        return " ".join(value.replace(settings.token, "***").split())
+
+    name, note = clean(account.name), clean(settings.note)
+    game = clean(getattr(account, "game", ""))
+    label = f"{note}（网站：{name}，{game}）" if note else f"{name}（{game}）"
+    tail = settings.token[-4:] if len(settings.token) > 4 else "—"
+    suffix = "（本任务单独指定）" if settings.task_override else ""
+    sys.stdout.write(f"mfa:yuanhub:private:本次同步到：{label} · {tail}{suffix}\n")
+    sys.stdout.flush()
+    return UploadPreparation(settings, account)
 
 
 def _parse_bound_account(response_body: str) -> BoundAccount:
     try:
         payload = json.loads(response_body)
+        status = payload.get("statusCode", payload.get("status_code"))
         data = payload.get("data")
     except (json.JSONDecodeError, AttributeError) as exc:
         raise RuntimeError("绑定账号接口返回了无效 JSON") from exc
+    if isinstance(status, int) and status >= 400:
+        raise AccountLookupError(status, _error_message(status, ""))
     if not isinstance(data, dict):
         raise RuntimeError("绑定账号接口响应缺少 data")
     account_id = str(data.get("id", "")).strip()
@@ -317,6 +319,7 @@ def _parse_bound_account(response_body: str) -> BoundAccount:
         name=str(data.get("name", "")).strip(),
         created_at=_optional_string(data.get("created_at")),
         updated_at=_optional_string(data.get("updated_at")),
+        game=str(data.get("game", "")).strip(),
     )
 
 
@@ -627,6 +630,8 @@ def upload_inventory_document(
 ) -> UploadResult:
     if settings.mode != AUTO_UPLOAD_MODE:
         raise ValueError("仅自动上报模式可以调用上传接口")
+    if not settings.token:
+        raise ValueError(TOKEN_REQUIRED_HINT)
     if timeout_seconds <= 0:
         raise ValueError("上传超时必须大于 0")
     if max_attempts < 1:
@@ -666,17 +671,16 @@ def upload_inventory_document(
             return UploadResult(False, status_code, message)
         except urllib_error.HTTPError as exc:
             response_body = exc.read().decode("utf-8", errors="replace")
-            message = _error_message(exc.code, response_body)
+            message = _error_message(exc.code, response_body).replace(settings.token, "***")
             if exc.code >= 500 and attempt + 1 < max_attempts:
                 _retry_wait(attempt)
                 continue
             return UploadResult(False, int(exc.code), message)
-        except (urllib_error.URLError, TimeoutError, OSError) as exc:
+        except (urllib_error.URLError, TimeoutError, OSError):
             if attempt + 1 < max_attempts:
                 _retry_wait(attempt)
                 continue
-            reason = getattr(exc, "reason", exc)
-            return UploadResult(False, None, f"网络连接失败：{reason}")
+            return UploadResult(False, None, "网络连接失败")
 
     raise RuntimeError("上传重试循环异常结束")
 

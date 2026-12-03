@@ -18,7 +18,7 @@ import unicodedata
 from uuid import UUID, uuid4
 
 from utils import logger
-from custom.action.inventory_reporting import AUTH_NODE_NAME, AUTO_UPLOAD_MODE, configured_upload_token, resolve_token
+from custom.action.inventory_reporting import AUTO_UPLOAD_MODE, read_upload_settings
 from custom.action.toolbox_diagnostics_log import collect_log, valid_log
 from custom.action.toolbox_diagnostics_transport import MAX_IMAGE, MAX_MANIFEST, deliver, trusted_base
 
@@ -955,7 +955,7 @@ _STAR_WORKER = DiagnosticWorker(ROOT / "debug/toolbox_diagnostics/star_backpack_
 
 
 @boundary
-def start_bag_diagnostics(context, settings):
+def start_bag_diagnostics(context, settings, account):
     node = context.get_node_data("背包识别诊断配置")
     attach = node.get("attach", {}) if isinstance(node, dict) else {}
     if (not isinstance(attach, dict) or attach.get("bag_scan_diagnostics", "images") != "images"
@@ -963,11 +963,13 @@ def start_bag_diagnostics(context, settings):
             or not trusted_base(settings.base_url)):
         _BAG_WORKER.configure("off")
         return None
-    return DiagnosticSession(settings.token, settings.base_url, "images", attach.get("resource"), "inventory_bag_scan")
+    session = DiagnosticSession(settings.token, settings.base_url, "images", attach.get("resource"), "inventory_bag_scan")
+    session.protect(settings.note, account.name if account else None, account.id if account else None)
+    return session
 
 
 @boundary
-def start_diagnostics(context, params):
+def start_diagnostics(context, params, settings=None, account=None):
     mode = params.get("toolbox_diagnostics", "summary")
     if mode not in {"summary", "images"}:
         _WORKER.configure("off")
@@ -977,20 +979,15 @@ def start_diagnostics(context, params):
         return None
     if getattr(context, "stop", False) is True:
         return None
-    try:
-        node = context.get_node_data(AUTH_NODE_NAME)
-    except Exception:
+    if settings is None:
+        try:
+            settings = read_upload_settings(context)
+        except (RuntimeError, ValueError):
+            return None
+    if settings.mode != AUTO_UPLOAD_MODE or not settings.token or not trusted_base(settings.base_url):
         return None
-    attach = node.get("attach", {}) if isinstance(node, dict) else {}
-    if not isinstance(attach, dict):
-        return None
-    token = configured_upload_token(attach)
-    if token is None or (isinstance(token, str) and not token.strip()):
-        token = resolve_token("")
-    base_url = attach.get("base_url")
-    if not isinstance(token, str) or not token.strip() or not isinstance(base_url, str) or not trusted_base(base_url):
-        return None
-    session = DiagnosticSession(token.strip(), base_url, mode, params.get("resource"))
+    session = DiagnosticSession(settings.token, settings.base_url, mode, params.get("resource"))
+    session.protect(settings.note, account.name if account else None, account.id if account else None)
     _WORKER.submit(session)
     return session
 

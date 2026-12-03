@@ -1,7 +1,6 @@
 import json
 from itertools import permutations
 import sys
-import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -19,15 +18,6 @@ from jsonschema import Draft202012Validator
 
 
 class GrowthFilterTests(unittest.TestCase):
-    def setUp(self):
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        token_store = patch.object(
-            inventory_reporting, "TOKEN_STORE_PATH", Path(directory.name) / "yuanhub_connection.json"
-        )
-        token_store.start()
-        self.addCleanup(token_store.stop)
-
     def reader(self, single=False):
         reader = _AgentInfoReader.__new__(_AgentInfoReader)
         reader.params = {
@@ -545,7 +535,8 @@ class GrowthFilterTests(unittest.TestCase):
         }
         context.get_node_data.side_effect = lambda key: nodes.get(key)
         with (
-            patch("custom.action.agent_info_collector.read_upload_settings", return_value=SimpleNamespace(base_url="https://example.test", token="secret")),
+            patch("custom.action.agent_info_collector.read_upload_settings", return_value=inventory_reporting.UploadSettings(
+                "自动上报", "secret", "https://example.test")),
             patch("custom.action.agent_info_collector.get_bound_account", return_value=SimpleNamespace(id="acc1", name="test")),
             patch("custom.action.agent_info_collector.read_growth_states", side_effect=RuntimeError("unavailable")),
             patch("custom.action.agent_info_collector._AgentInfoReader") as reader,

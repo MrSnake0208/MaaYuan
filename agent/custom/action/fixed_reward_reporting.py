@@ -14,10 +14,11 @@ from maa.custom_action import CustomAction
 
 from custom.action.inventory_reporting import (
     AUTO_UPLOAD_MODE,
-    DAILY_TOKEN_REQUIRED_HINT,
     LOCAL_ONLY_MODE,
+    UploadPreparation,
     append_inventory_report,
     build_exchange_document,
+    prepare_upload,
     read_upload_settings,
     update_upload_status,
     upload_inventory_document,
@@ -128,16 +129,16 @@ def build_fixed_reward_results(
 
 
 def _save_and_upload(
-    context: Context,
+    prepared: UploadPreparation,
     config: dict,
     plan: FixedRewardPlan,
     results: list[dict],
 ) -> Path:
-    upload_settings = read_upload_settings(context, DAILY_TOKEN_REQUIRED_HINT)
+    upload_settings = prepared.settings
     bound_account, report_path = _resolve_inventory_report_context(
         config,
         None,
-        upload_settings,
+        prepared,
     )
     timestamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
     document = build_exchange_document(
@@ -203,8 +204,9 @@ class FixedRewardReporting(CustomAction):
                 raise ValueError(f"未找到固定奖励配置节点: {config_node}")
             attach = config.get("attach")
             plan = parse_fixed_reward_plan(attach)
+            prepared = prepare_upload(read_upload_settings(context))
             results = build_fixed_reward_results(plan, _item_names())
-            report_path = _save_and_upload(context, attach, plan, results)
+            report_path = _save_and_upload(prepared, attach, plan, results)
             logger.info(
                 "【广陵库房】历练扫荡奖励已记录："
                 f"channel={plan.acquisition_channel}, sweeps={plan.sweep_count}, "

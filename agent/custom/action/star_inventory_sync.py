@@ -6,7 +6,6 @@ import os
 import re
 import tempfile
 import uuid
-from dataclasses import replace
 from pathlib import Path
 from urllib import error as urllib_error
 from urllib import request as urllib_request
@@ -15,7 +14,10 @@ from maa.agent.agent_server import AgentServer
 from maa.context import Context
 from maa.custom_action import CustomAction
 from maa.library import Library
-from custom.action.inventory_reporting import AUTO_UPLOAD_MODE, TOKEN_REQUIRED_HINT, get_bound_account, read_upload_settings, resolve_token
+from custom.action.inventory_reporting import (
+    AUTO_UPLOAD_MODE, INVALID_ACCOUNT_HINT, TOKEN_REQUIRED_HINT, UploadPreparation,
+    get_bound_account, prepare_upload, read_upload_settings,
+)
 from custom.action.star_full_local_ocr_shadow import FullShadowSession, SYNC_DIAGNOSTICS_RETENTION_VERSION
 from custom.action.star_diagnostics import start_star_diagnostics
 from custom.action.toolbox_diagnostics import call
@@ -98,7 +100,7 @@ def post_inventory(payload: dict, settings, timeout_seconds=30.0) -> dict:
         except (ValueError, AttributeError):
             pass
         message = {
-            401: '连接码无效；' + TOKEN_REQUIRED_HINT,
+            401: INVALID_ACCOUNT_HINT,
             403: '连接码权限不足，请在 YuanHub 连接管理补齐 MaaYuan 权限（星石自动同步）',
             409: '云端背包已变化或旧计划待继承，请先处理云端状态；本地扫描和原批次已保留',
             422: '扫描数据未通过云端校验，本地完整数据已保留',
@@ -109,7 +111,26 @@ def post_inventory(payload: dict, settings, timeout_seconds=30.0) -> dict:
         return dict(success=False, status='cloud_sync_failed', message='网络或响应异常，无法确认云端结果；本地数据和原批次已保留，下次任务安全重试')
 
 
-def sync_saved_inventory(context, directory: Path) -> dict:
+def _prepare_sync(context) -> UploadPreparation:
+    return prepare_upload(read_upload_settings(context, force_sync=True), lookup=get_bound_account)
+
+
+def _bind_saved_inventory(directory: Path, prepared: UploadPreparation) -> None:
+    settings, account = prepared.settings, prepared.account
+    account_id = account.id if account is not None else settings.expected_account_id
+    if not account_id:
+        raise ValueError('未能核验星石背包的同步账号')
+    binding = dict(account_id=account_id, base_url=settings.base_url)
+    binding_path = directory / 'sync-binding.json'
+    if binding_path.exists():
+        if json.loads(binding_path.read_text(encoding='utf-8')) != binding:
+            raise ValueError('连接账号或服务地址已变化，禁止将原扫描重试到另一账号')
+    else:
+        with binding_path.open('x', encoding='utf-8') as stream:
+            json.dump(binding, stream, ensure_ascii=False)
+
+
+def sync_saved_inventory(context, directory: Path, prepared: UploadPreparation | None = None) -> dict:
     """The upload document is written before HTTP and is immutable across retries."""
     payload_path = directory / 'inventory-sync.json'
     if payload_path.exists():
@@ -121,21 +142,13 @@ def sync_saved_inventory(context, directory: Path) -> dict:
         payload = compact_inventory(json.loads((directory / 'inventory.json').read_text(encoding='utf-8')), str(uuid.uuid4()))
         with payload_path.open('x', encoding='utf-8') as stream:
             json.dump(payload, stream, ensure_ascii=False, indent=2)
-    settings = replace(read_upload_settings(context), mode=AUTO_UPLOAD_MODE)
-    settings = replace(settings, token=resolve_token(settings.token))
-    if not settings.token:
+    prepared = prepared if prepared is not None else _prepare_sync(context)
+    settings, account = prepared.settings, prepared.account
+    if settings.mode != AUTO_UPLOAD_MODE:
         raise ValueError(TOKEN_REQUIRED_HINT + '，并补齐星石自动同步权限')
-    # Reuse the existing token/account lookup. Persist identity only locally, never
-    # in the compact transfer document, so changing token cannot redirect a retry.
-    account = get_bound_account(settings, max_attempts=1)
-    binding = dict(account_id=account.id, base_url=settings.base_url)
-    binding_path = directory / 'sync-binding.json'
-    if binding_path.exists():
-        if json.loads(binding_path.read_text(encoding='utf-8')) != binding:
-            raise ValueError('连接账号或服务地址已变化，禁止将原扫描重试到另一账号')
-    else:
-        with binding_path.open('x', encoding='utf-8') as stream:
-            json.dump(binding, stream, ensure_ascii=False)
+    _bind_saved_inventory(directory, prepared)
+    if account is None:
+        raise ValueError('暂未核验星石背包的同步账号；已保留原批次')
     result = post_inventory(payload, settings)
     if result.get('success') and result['receipt'].get('account_id') != account.id:
         result = dict(success=False, status='cloud_sync_failed', message='响应账号不一致，未确认同步成功；原批次已保留')
@@ -214,27 +227,40 @@ class StarInventorySync(CustomAction):
         if not root.is_relative_to(REPO):
             raise ValueError('output must remain inside MaaYuan')
         directory = None
-        diagnostics = start_star_diagnostics(context, params)
+        diagnostics = None
         result = None
         failure = None
         local = None
         try:
+            prepared = _prepare_sync(context)
+            diagnostics = start_star_diagnostics(context, params, prepared)
+            if prepared.settings.mode != AUTO_UPLOAD_MODE:
+                logger.warning('星石背包同步需要有效的 YuanHub 账号，未开始扫描。')
+                return False
             latest = json.loads((root / 'latest.json').read_text(encoding='utf-8')) if (root / 'latest.json').exists() else {}
             if latest.get('outcome') in ('cloud_sync_pending', 'cloud_sync_failed'):
                 pending_directory = (root / latest['directory']).resolve()
                 if pending_directory.parent != root:
                     raise ValueError('invalid pending directory')
-                directory = pending_directory
-                logger.info('正在重试上次完整扫描的同步，保留原批次编号')
-            else:
+                if (pending_directory / 'sync-binding.json').is_file():
+                    directory = pending_directory
+                    logger.info('正在重试上次完整扫描的同步，保留原批次编号')
+                else:
+                    logger.warning('上次扫描未绑定 YuanHub 账号，已保留本地结果，本次重新扫描。')
+            if directory is None:
                 session = FullShadowSession(context, params)
                 directory = session.out
                 if not session.execute():
                     logger.error('星石背包识别未完成，本次未上传。诊断已保留。')
                     return False
+                if prepared.account is None and not prepared.settings.expected_account_id:
+                    logger.warning('星石背包已保存到本地；账号暂未核验，请核验账号后重新扫描同步。')
+                    return False
+                # A restart must not make a newly scanned batch eligible for another account.
+                _bind_saved_inventory(directory, prepared)
             # A crash or lost response after this write resumes the original scan.
             write(root / 'latest.json', dict(directory=directory.name, complete=True, outcome='cloud_sync_pending'))
-            result = sync_saved_inventory(context, directory)
+            result = sync_saved_inventory(context, directory, prepared)
             write(root / 'latest.json', dict(directory=directory.name, complete=True, outcome='synced' if result['success'] else 'cloud_sync_failed'))
             if result['success']:
                 local = json.loads((directory / 'inventory.json').read_text(encoding='utf-8'))

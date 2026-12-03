@@ -40,13 +40,6 @@ class AgentInfoCollectorParsingTests(unittest.TestCase):
     def setUp(self):
         from custom.action.operator_growth_exchange import _operator_catalog_by_id
 
-        directory = tempfile.TemporaryDirectory()
-        self.addCleanup(directory.cleanup)
-        token_store = patch.object(
-            inventory_reporting, "TOKEN_STORE_PATH", Path(directory.name) / "yuanhub_connection.json"
-        )
-        token_store.start()
-        self.addCleanup(token_store.stop)
         _operator_catalog_by_id.cache_clear()
         self.addCleanup(_operator_catalog_by_id.cache_clear)
         def confirm_page_click(reader, key, image, target, source):
@@ -1056,7 +1049,8 @@ class AgentInfoCollectorParsingTests(unittest.TestCase):
 
         with (
             patch.object(collector, "_AgentInfoReader", Reader),
-            patch.object(collector, "read_upload_settings", return_value=object()),
+            patch.object(collector, "read_upload_settings", return_value=inventory_reporting.UploadSettings(
+                "自动上报", "test-code", "https://example.test")),
             patch.object(collector, "get_bound_account", return_value=account),
         ):
             result = AgentInfoCollector().run(context, argv)

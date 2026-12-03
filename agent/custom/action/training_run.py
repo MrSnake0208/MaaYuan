@@ -19,18 +19,13 @@ from maa.custom_action import CustomAction
 
 from custom.action.fixed_reward_reporting import FixedRewardPlan, _item_names, build_fixed_reward_results
 from custom.action.inventory_reporting import (
-    ACCOUNT_PATH,
-    AUTH_NODE_NAME,
-    AUTO_UPLOAD_MODE,
-    DEFAULT_BASE_URL,
-    TOKEN_REQUIRED_HINT,
-    UploadSettings,
-    _parse_bound_account,
+    INVALID_ACCOUNT_HINT,
     _retry_wait,
     append_inventory_report,
     build_exchange_document,
-    configured_upload_token,
     inventory_recovery_hint,
+    prepare_upload,
+    read_upload_settings,
     update_upload_status,
     upload_inventory_document,
 )
@@ -87,7 +82,7 @@ class HubError(RuntimeError):
         if message is None:
             message = {
                 0: "请求超时或连接失败",
-                401: "连接码无效或已失效",
+                401: INVALID_ACCOUNT_HINT,
                 403: "连接码缺少权限或账号绑定不符",
                 409: "计划或批次状态已变化",
                 422: "计划条目或剩余次数已变化",
@@ -121,14 +116,7 @@ def _development_base_url() -> str | None:
 
 class TrainingHub:
     def __init__(self, context: Context):
-        node = context.get_node_data(AUTH_NODE_NAME) or {}
-        config = node.get("attach") or {}
-        token = configured_upload_token(config)
-        if not isinstance(token, str) or token.strip() in ("", "{token}"):
-            raise ValueError(TOKEN_REQUIRED_HINT)
-        token = token.strip()
-        if any(not 33 <= ord(char) <= 126 for char in token):
-            raise ValueError("YuanHub 连接码格式无效，请重新复制")
+        settings = read_upload_settings(context, force_sync=True)
         base_url = _development_base_url()
         self.dev_key = None
         handlers = [_NoRedirect(), request.HTTPSHandler(context=create_https_context())]
@@ -137,10 +125,10 @@ class TrainingHub:
             handlers.append(request.ProxyHandler({}))
             logger.info(f"正在使用开发地址 {base_url}")
         else:
-            base_url = config.get("base_url", DEFAULT_BASE_URL)
-            if not isinstance(base_url, str) or not trusted_base(base_url):
+            base_url = settings.base_url
+            if not trusted_base(base_url):
                 raise ValueError("YuanHub 历练仅支持受信任的 HTTPS 服务地址")
-        self.settings = UploadSettings(AUTO_UPLOAD_MODE, token, base_url.rstrip("/"))
+        self.settings = replace(settings, base_url=base_url)
         self.opener = request.build_opener(*handlers)
 
     def call(self, method: str, path: str, body: dict | None = None):
@@ -460,8 +448,11 @@ class YuanHubTrainingRun(CustomAction):
             if dry_run:
                 logger.info("【演练】将检查计划和扫荡按钮，归还本次领取的批次")
             hub = TrainingHub(context)
+            account = prepare_upload(hub.settings, opener=hub.opener).account
+            if account is None:
+                logger.warning("未能确认 YuanHub 账号，未开始读取或执行储备历练计划。")
+                return CustomAction.RunResult(success=False)
             with _instance_journal(context, hub.dev_key) as (instance_id, path):
-                account = _parse_bound_account(json.dumps(hub.call("GET", ACCOUNT_PATH)))
                 if _recover_pending(hub, path, instance_id, account.id):
                     _execute_plan(context, hub, path, instance_id, account.id, dry_run=dry_run)
             return CustomAction.RunResult(success=True)

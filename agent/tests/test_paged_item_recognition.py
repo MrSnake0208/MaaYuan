@@ -47,6 +47,7 @@ from custom.reco.agent_item import (  # noqa: E402
     recognize_count_digits,
 )
 from custom.action.toolbox_diagnostics import DiagnosticSession  # noqa: E402
+from custom.action.inventory_reporting import UploadPreparation  # noqa: E402
 
 
 class BagDetailCorrectionTests(unittest.TestCase):
@@ -265,7 +266,7 @@ class PagedItemRecognitionSnapshotListTests(unittest.TestCase):
         account, path = _resolve_inventory_report_context(
             {"inventory_report_path": "StockReport.txt"},
             SnapshotList("tab1", "item", ("jizhi",)),
-            settings,
+            UploadPreparation(settings),
         )
 
         self.assertIsNone(account)
@@ -277,17 +278,13 @@ class PagedItemRecognitionSnapshotListTests(unittest.TestCase):
             report_filename="大号",
         )
 
-        _, path = _resolve_inventory_report_context({}, None, settings)
+        _, path = _resolve_inventory_report_context({}, None, UploadPreparation(settings))
 
         self.assertEqual(path.name, "DailyRewards-大号.txt")
 
     @patch("custom.action.paged_item_recognition.logger.warning")
-    @patch(
-        "custom.action.paged_item_recognition.get_bound_account",
-        side_effect=RuntimeError("offline"),
-    )
     def test_auto_account_lookup_failure_falls_back_to_local_report(
-        self, get_account, warning
+        self, warning
     ):
         settings = SimpleNamespace(
             mode="自动上报",
@@ -297,17 +294,15 @@ class PagedItemRecognitionSnapshotListTests(unittest.TestCase):
         account, path = _resolve_inventory_report_context(
             {"inventory_report_path": "StockReport.txt"},
             SnapshotList("tab1", "item", ("jizhi",)),
-            settings,
+            UploadPreparation(settings, error=RuntimeError("offline")),
         )
 
         self.assertIsNone(account)
         self.assertEqual(path.name, "StockReport.txt")
-        get_account.assert_called_once_with(settings)
         self.assertIn("继续扫描", warning.call_args.args[0])
 
-    @patch("custom.action.paged_item_recognition.get_bound_account")
-    def test_auto_account_lookup_keeps_account_specific_name(self, get_account):
-        get_account.return_value = SimpleNamespace(id="acc_main", name="大号")
+    def test_auto_account_lookup_keeps_account_specific_name(self):
+        verified = SimpleNamespace(id="acc_main", name="大号")
         settings = SimpleNamespace(
             mode="自动上报",
             report_filename=None,
@@ -316,7 +311,7 @@ class PagedItemRecognitionSnapshotListTests(unittest.TestCase):
         account, path = _resolve_inventory_report_context(
             {"inventory_report_path": "StockReport.txt"},
             SnapshotList("tab1", "item", ("jizhi",)),
-            settings,
+            UploadPreparation(settings, account=verified),
         )
 
         self.assertEqual(account.id, "acc_main")

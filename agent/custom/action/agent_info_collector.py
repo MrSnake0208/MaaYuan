@@ -23,10 +23,13 @@ from custom.action.operator_scan_diagnostics import ScanFailureDiagnostics
 from custom.action.operator_scan_upload import OperatorScanUploadQueue, UploadFailure
 from custom.action.toolbox_diagnostics import call as diagnostic_call, start_diagnostics
 from custom.action.inventory_reporting import (
+    AUTO_UPLOAD_MODE,
+    INVALID_ACCOUNT_HINT,
     TOKEN_REQUIRED_HINT,
     UploadSettings,
     bound_account_report_filename,
     get_bound_account,
+    prepare_upload,
     read_upload_settings,
 )
 from custom.action.operator_growth_exchange import (
@@ -514,7 +517,7 @@ def _sync_failure_reason(error: Exception) -> str:
     message = str(error)
     status = getattr(cause, "code", None)
     if status == 401 or "HTTP 401" in message:
-        return "连接码无效或已被删除；" + TOKEN_REQUIRED_HINT
+        return INVALID_ACCOUNT_HINT
     if status == 403 or "HTTP 403" in message:
         return "连接码权限不足或绑定账号不匹配"
     if status == 429 or "HTTP 429" in message:
@@ -3088,13 +3091,13 @@ class AgentInfoCollector(CustomAction):
         params["min_rarity"] = min_rarity
         reader = None
         settings = None
-        diagnostics = start_diagnostics(context, params)
-        if diagnostics is not None:
-            params["_toolbox_diagnostics"] = diagnostics
+        diagnostics = None
         stage = "initialize"
         stopped = False
         success = False
         try:
+            if not params.get("upload") or params.get("disc_compare") or params.get("name_compare"):
+                diagnostics = start_diagnostics(context, params)
             if params.get("disc_compare"):
                 success = _AgentInfoReader(context, params).run_disc_comparison()
                 return CustomAction.RunResult(success=success)
@@ -3112,23 +3115,34 @@ class AgentInfoCollector(CustomAction):
                 raise CollectorConfigError("仅扫描养成中密探需要启用同步至 YuanHub；" + TOKEN_REQUIRED_HINT, "active_only_requires_sync")
             if params.get("upload"):
                 stage = "account"
-                settings = read_upload_settings(context)
-                account = get_bound_account(settings)
-                diagnostic_call(diagnostics, "protect", account.name, account.id)
-                account_part = bound_account_report_filename(account)
-                params["output"] = f"YuanHubMyBox-{account_part}.json"
-                if params.get("active_only"):
-                    try:
-                        params["growth_states"] = read_growth_states(settings.base_url, settings.token, account.id)
-                    except (ValueError, RuntimeError) as exc:
-                        diagnostic_call(diagnostics, "issue", "annotations_failed", "annotations", exception=exc, reason="annotations_failed")
-                        logger.bind(console=False).error(f"AgentInfoCollector: {exc}")
-                        logger.error(f"采集中断：无法读取养成状态，{_sync_failure_reason(exc)}")
-                        return CustomAction.RunResult(success=False)
-                logger.bind(console=False).info(
-                    "AgentInfoCollector: 已按 Token 绑定子账号选择本地报告 "
-                    f"account_id={account.id!r}, output={params['output']!r}"
-                )
+                prepared = prepare_upload(read_upload_settings(context, force_sync=True), lookup=get_bound_account)
+                settings, account = prepared.settings, prepared.account
+                diagnostics = start_diagnostics(context, params, settings, account)
+                if diagnostics is not None:
+                    params["_toolbox_diagnostics"] = diagnostics
+                if settings.mode != AUTO_UPLOAD_MODE:
+                    params["upload"] = False
+                    settings = None
+                    if params.get("active_only"):
+                        params["active_only"] = False
+                        logger.warning("本次仅保存到本地，不按 YuanHub 养成状态筛选密探。")
+                elif prepared.error is not None:
+                    raise prepared.error
+                elif account is not None:
+                    account_part = bound_account_report_filename(account)
+                    params["output"] = f"YuanHubMyBox-{account_part}.json"
+                    if params.get("active_only"):
+                        try:
+                            params["growth_states"] = read_growth_states(settings.base_url, settings.token, account.id)
+                        except (ValueError, RuntimeError) as exc:
+                            diagnostic_call(diagnostics, "issue", "annotations_failed", "annotations", exception=exc, reason="annotations_failed")
+                            logger.bind(console=False).error(f"AgentInfoCollector: {exc}")
+                            logger.error(f"采集中断：无法读取养成状态，{_sync_failure_reason(exc)}")
+                            return CustomAction.RunResult(success=False)
+                    logger.bind(console=False).info(
+                        "AgentInfoCollector: 已按 Token 绑定子账号选择本地报告 "
+                        f"account_id={account.id!r}, output={params['output']!r}"
+                    )
             stage = "catalog"
             reader = _AgentInfoReader(context, params, upload_settings=settings)
             stage = "initialize"

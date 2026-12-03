@@ -41,16 +41,15 @@ from custom.reco.agent_item import (
 )
 from custom.action.inventory_reporting import (
     AUTO_UPLOAD_MODE,
-    DAILY_TOKEN_REQUIRED_HINT,
     LOCAL_ONLY_MODE,
-    TOKEN_REQUIRED_HINT,
+    UploadPreparation,
     append_inventory_report,
     bound_account_report_filename,
     build_exchange_document,
-    get_bound_account,
     inventory_recovery_hint,
     is_dispatch_reward,
     parse_record_options,
+    prepare_upload,
     read_upload_settings,
     resolve_inventory_report_destination,
     update_upload_status,
@@ -1791,15 +1790,10 @@ def _resolve_bag_count(
 def _resolve_inventory_report_context(
     params: dict,
     snapshot_list: SnapshotList | None,
-    upload_settings,
+    prepared: UploadPreparation,
 ) -> tuple[Any | None, Path]:
-    bound_account = None
-    account_error: Exception | None = None
-    if upload_settings.mode == AUTO_UPLOAD_MODE:
-        try:
-            bound_account = get_bound_account(upload_settings)
-        except Exception as exc:
-            account_error = exc
+    upload_settings = prepared.settings
+    bound_account = prepared.account
 
     filename_part = (
         bound_account_report_filename(bound_account)
@@ -1819,11 +1813,10 @@ def _resolve_inventory_report_context(
         REPO_ROOT,
         filename_prefix=filename_prefix,
     )
-    if account_error is not None:
+    if prepared.error is not None:
         logger.warning(
-            "【广陵库房】 查询 Token 绑定账号失败，继续扫描并保存"
-            f"本地报告至 {report_path}；扫描完成后仍会尝试自动上报："
-            f"{account_error}"
+            "【广陵库房】未能核验绑定账号，继续扫描并保存"
+            f"本地报告至 {report_path}；完成后仍会尝试自动上报。"
         )
     return bound_account, report_path
 
@@ -1997,18 +1990,17 @@ class PagedItemRecognition(CustomAction):
                 raise ValueError("库存记录必须启用 recognize_count")
             if not bool(params.get("count_required", True)):
                 raise ValueError("库存记录必须启用 count_required")
-            upload_settings = read_upload_settings(
-                context, TOKEN_REQUIRED_HINT if snapshot_list is not None else DAILY_TOKEN_REQUIRED_HINT,
-            )
+            prepared = prepare_upload(read_upload_settings(context))
+            upload_settings = prepared.settings
             bound_account, inventory_report_path = _resolve_inventory_report_context(
-                params, snapshot_list, upload_settings
+                params, snapshot_list, prepared
             )
             bag_tab = snapshot_list.name if snapshot_list is not None else ""
             bag_label = {"tab1": "背包物品", "tab3-1": "养成材料", "tab3-2": "密探心纸"}.get(bag_tab, "背包")
             if bag_tab:
                 logger.info(f"【广陵库房】正在录入{bag_label}……")
             bag_diagnostics = (
-                start_bag_diagnostics(context, upload_settings)
+                start_bag_diagnostics(context, upload_settings, bound_account)
                 if bag_tab
                 else None
             )
