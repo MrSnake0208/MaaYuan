@@ -1,4 +1,4 @@
-"""Complete local OCR -> durable, compact inventory -> bound-account HTTP sync."""
+"""Durable, bound-account HTTP sync for complete and scoped local OCR results."""
 from __future__ import annotations
 
 import json
@@ -18,7 +18,9 @@ from custom.action.inventory_reporting import (
     AUTO_UPLOAD_MODE, INVALID_ACCOUNT_HINT, TOKEN_REQUIRED_HINT, UploadPreparation,
     get_bound_account, prepare_upload, read_upload_settings,
 )
-from custom.action.star_full_local_ocr_shadow import FullShadowSession, SYNC_DIAGNOSTICS_RETENTION_VERSION
+from custom.action.star_full_local_ocr_shadow import (
+    FullShadowSession, ORANGE_FILTER_SECTIONS, SYNC_DIAGNOSTICS_RETENTION_VERSION, custom_inventory_scope,
+)
 from custom.action.star_diagnostics import start_star_diagnostics
 from custom.action.toolbox_diagnostics import call
 from utils import logger
@@ -26,6 +28,7 @@ from utils.star_local_ocr_shadow import REPO, write
 
 __all__ = ['StarInventorySync']
 SYNC_PATH = '/open-api/star/inventory-sync'
+SCOPED_SYNC_PATH = SYNC_PATH + '/scoped'
 QUALITY = {'橙': 'orange', '紫': 'purple', '蓝': 'blue', '绿': 'green', '白': 'white',
            **{q: q for q in ('orange', 'purple', 'blue', 'green', 'white')}}
 MAX_LEVEL = {'orange': 60, 'purple': 60, 'blue': 50, 'green': 40, 'white': 30}
@@ -36,8 +39,17 @@ def compact_inventory(local: dict, scan_id: str) -> dict:
     """Preserve every positional instance; never deduplicate by attributes."""
     if str(uuid.UUID(scan_id)) != scan_id:
         raise ValueError('invalid scan_id')
-    if local.get('schemaVersion') != 2 or local.get('complete') is not True:
+    if local.get('complete') is not True:
         raise ValueError('本地扫描未完整完成，禁止同步')
+    scan_scope = 'full'
+    version = local.get('schemaVersion')
+    if type(version) is int and version == 1 and local.get('mode') == 'local-filtered-star-scan':
+        scan_scope = next((scope for scope in ORANGE_FILTER_SECTIONS
+                           if local.get('scope') == custom_inventory_scope(scope)), None)
+        if scan_scope is None:
+            raise ValueError('本地扫描范围无效，禁止同步')
+    elif version != 2 or 'scope' in local:
+        raise ValueError('本地扫描格式无效，禁止同步')
     entries = []
     counts = {}
     for kind in ('main', 'support'):
@@ -52,23 +64,31 @@ def compact_inventory(local: dict, scan_id: str) -> dict:
             name = item.get('name')
             if item.get('section') != kind or not isinstance(name, str) or not name.strip() or quality is None or type(level) is not int or not 1 <= level <= MAX_LEVEL[quality]:
                 raise ValueError('星石字段不完整或无效，禁止同步')
+            if (scan_scope != 'full' and quality != 'orange'
+                    and (scan_scope, kind, quality) != ('orange_with_purple_main', 'main', 'purple')):
+                raise ValueError('星石条目超出本次扫描范围，禁止同步')
             entries.append(dict(kind=kind, name=name, quality=quality, level=level))
     exp = local.get('experience', {})
     experience = {kind: exp.get(kind + 'Count') for kind in ('orange', 'purple', 'white')}
     if any(value is not None and (type(value) is not int or not 0 <= value <= MAX_COUNT)
            for value in experience.values()) or len(entries) > 1000:
         raise ValueError('经验数量非法或星石数量超限，禁止同步')
-    payload = dict(format='maayuan-star-inventory', version=1, scan_id=scan_id, complete=True,
-                   counts=counts, inventory=entries, experience=experience)
-    # Historical saved batches omit bag unchanged, preserving their retry identity.
+    payload = dict(format='maayuan-star-inventory', version=1 if scan_scope == 'full' else 2,
+                   scan_id=scan_id, complete=True, counts=counts, inventory=entries, experience=experience)
+    if scan_scope != 'full':
+        payload['scope'] = scan_scope
     if 'bag' in local:
         bag = local['bag']
-        capacity = None
         if bag.get('complete') is True:
             current, capacity = bag.get('currentCount'), bag.get('capacity')
-            if type(current) is not int or current != len(entries) or type(capacity) is not int or not current <= capacity <= MAX_COUNT or capacity <= 0:
-                raise ValueError('背包数量或容量与完整扫描不一致，禁止同步')
-        payload['bag'] = dict(current_count=len(entries), capacity=capacity)
+            if (type(current) is not int or current < len(entries)
+                    or scan_scope == 'full' and current != len(entries)
+                    or type(capacity) is not int or not 0 < capacity <= MAX_COUNT or current > capacity):
+                raise ValueError('背包数量或容量与本地扫描不一致，禁止同步')
+            payload['bag'] = dict(current_count=current, capacity=capacity)
+        elif scan_scope == 'full':
+            # Keep historical full-sync retry documents identical.
+            payload['bag'] = dict(current_count=len(entries), capacity=None)
     return payload
 
 
@@ -80,8 +100,10 @@ class NoRedirect(urllib_request.HTTPRedirectHandler):
 
 def post_inventory(payload: dict, settings, timeout_seconds=30.0) -> dict:
     """One POST. An uncertain result keeps the same on-disk batch for the next run."""
+    scoped = payload.get('version') == 2
+    path = SCOPED_SYNC_PATH if scoped else SYNC_PATH
     request = urllib_request.Request(
-        settings.base_url + SYNC_PATH, json.dumps(payload, ensure_ascii=False).encode('utf-8'),
+        settings.base_url + path, json.dumps(payload, ensure_ascii=False).encode('utf-8'),
         {'Authorization': 'Bearer ' + settings.token, 'Accept': 'application/json',
          'Content-Type': 'application/json; charset=utf-8', 'User-Agent': 'MaaYuan-StarInventory/1'}, method='POST')
     try:
@@ -105,6 +127,8 @@ def post_inventory(payload: dict, settings, timeout_seconds=30.0) -> dict:
             409: '云端背包已变化或旧计划待继承，请先处理云端状态；本地扫描和原批次已保留',
             422: '扫描数据未通过云端校验，本地完整数据已保留',
         }.get(exc.code, '云端同步失败，已保留原批次，下次任务可安全重试')
+        if scoped and exc.code in (404, 405):
+            message = '当前 YuanHub 尚未支持按范围同步。已保留原批次，服务端更新后可重试。'
         return dict(success=False, status='cloud_sync_failed', http_status=exc.code,
                     error_code=code if code in {'star_plan_inheritance_pending', 'star_state_revision_conflict', 'star_sync_scan_conflict'} else '', message=message)
     except (urllib_error.URLError, TimeoutError, OSError, ValueError, AttributeError):
@@ -130,16 +154,23 @@ def _bind_saved_inventory(directory: Path, prepared: UploadPreparation) -> None:
             json.dump(binding, stream, ensure_ascii=False)
 
 
-def sync_saved_inventory(context, directory: Path, prepared: UploadPreparation | None = None) -> dict:
+def sync_saved_inventory(
+    context, directory: Path, prepared: UploadPreparation | None = None, *, scan_scope: str | None = None,
+) -> dict:
     """The upload document is written before HTTP and is immutable across retries."""
     payload_path = directory / 'inventory-sync.json'
-    if payload_path.exists():
+    local = json.loads((directory / 'inventory.json').read_text(encoding='utf-8'))
+    saved = payload_path.exists()
+    if saved:
         payload = json.loads(payload_path.read_text(encoding='utf-8'))
         # Detect any changed local source before a retry instead of minting a new ID.
-        if payload != compact_inventory(json.loads((directory / 'inventory.json').read_text(encoding='utf-8')), payload['scan_id']):
+        if payload != compact_inventory(local, payload['scan_id']):
             raise ValueError('已保存批次与本地扫描不一致，禁止改写或生成新批次')
     else:
-        payload = compact_inventory(json.loads((directory / 'inventory.json').read_text(encoding='utf-8')), str(uuid.uuid4()))
+        payload = compact_inventory(local, str(uuid.uuid4()))
+    if scan_scope is not None and payload.get('scope', 'full') != scan_scope:
+        raise ValueError('已保存批次与所选扫描范围不一致，禁止提交')
+    if not saved:
         with payload_path.open('x', encoding='utf-8') as stream:
             json.dump(payload, stream, ensure_ascii=False, indent=2)
     prepared = prepared if prepared is not None else _prepare_sync(context)
@@ -192,6 +223,10 @@ def prune_synced_diagnostics(directory: Path, local: dict) -> None:
             sections[name]['terminal_row_offset']=section['terminal_selection']['selected_row_offset']
     compact={'run_id':report['run_id'],'outcome':'synced','complete':True,
              'sections':sections,'action_wall_ms':report['action_wall_ms'],'diagnostics_pruned':True}
+    if 'scope' in local:
+        compact['scope'] = local['scope']
+        for name, section in sections.items():
+            section['final_count'] = local['sections'][name]['count']
     # Keep the full index until removal succeeds so a failed cleanup leaves a
     # report and the already-persisted inventory, request and receipt intact.
     with tempfile.NamedTemporaryFile(mode='w',encoding='utf-8',dir=directory,
@@ -211,6 +246,8 @@ def prune_synced_diagnostics(directory: Path, local: dict) -> None:
 def sync_success_message(local: dict) -> str:
     main = len(local['sections']['main']['items'])
     support = len(local['sections']['support']['items'])
+    if 'scope' in local:
+        return f'星石范围同步完成。\n本次同步主星{main}颗，辅星{support}颗。'
     count = main + support
     capacity = local.get('bag', {}).get('capacity')
     bag = f'背包{count}/{capacity}。' if type(capacity) is int and capacity >= count and capacity > 0 else f'背包{count}颗，容量未知。'
@@ -223,6 +260,11 @@ class StarInventorySync(CustomAction):
         if not isinstance(context, Context) or not Library.is_agent_server():
             raise RuntimeError('actual Agent Context required')
         params = json.loads(argv.custom_action_param)
+        scan_scope = params.get('scope', 'full')
+        if scan_scope != 'full':
+            if scan_scope not in ORANGE_FILTER_SECTIONS:
+                raise ValueError('unsupported star sync scope')
+            params.setdefault('output', f'debug/star-local-sync/{scan_scope}')
         root = (REPO / params.get('output', 'debug/star-local-ocr')).resolve()
         if not root.is_relative_to(REPO):
             raise ValueError('output must remain inside MaaYuan')
@@ -233,7 +275,8 @@ class StarInventorySync(CustomAction):
         local = None
         try:
             prepared = _prepare_sync(context)
-            diagnostics = start_star_diagnostics(context, params, prepared)
+            if scan_scope == 'full':
+                diagnostics = start_star_diagnostics(context, params, prepared)
             if prepared.settings.mode != AUTO_UPLOAD_MODE:
                 logger.warning('星石背包同步需要有效的 YuanHub 账号，未开始扫描。')
                 return False
@@ -244,11 +287,12 @@ class StarInventorySync(CustomAction):
                     raise ValueError('invalid pending directory')
                 if (pending_directory / 'sync-binding.json').is_file():
                     directory = pending_directory
-                    logger.info('正在重试上次完整扫描的同步，保留原批次编号')
+                    label = '完整扫描' if scan_scope == 'full' else '该范围扫描'
+                    logger.info(f'正在重试上次{label}的同步，保留原批次编号')
                 else:
                     logger.warning('上次扫描未绑定 YuanHub 账号，已保留本地结果，本次重新扫描。')
             if directory is None:
-                session = FullShadowSession(context, params)
+                session = FullShadowSession(context, params, scan_scope=scan_scope)
                 directory = session.out
                 if not session.execute():
                     logger.error('星石背包识别未完成，本次未上传。诊断已保留。')
@@ -260,7 +304,7 @@ class StarInventorySync(CustomAction):
                 _bind_saved_inventory(directory, prepared)
             # A crash or lost response after this write resumes the original scan.
             write(root / 'latest.json', dict(directory=directory.name, complete=True, outcome='cloud_sync_pending'))
-            result = sync_saved_inventory(context, directory, prepared)
+            result = sync_saved_inventory(context, directory, prepared, scan_scope=scan_scope)
             write(root / 'latest.json', dict(directory=directory.name, complete=True, outcome='synced' if result['success'] else 'cloud_sync_failed'))
             if result['success']:
                 local = json.loads((directory / 'inventory.json').read_text(encoding='utf-8'))
