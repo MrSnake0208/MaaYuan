@@ -112,6 +112,17 @@ Android 端基于 **[MaaFwApp](https://github.com/syoius/MaaFwApp/tree/maayuan)*
 
 ## 使用说明
 
+### 桌面版更新
+
+首次升级会同步 GUI、Python 和资源，保留旧实例、配置、定时、作业及录制。按你平时使用的更新来源操作：
+
+- **Mirror 酱**：兼容更新包上线后，在旧版点击平时用的更新按钮。不要选「强制重新下载」。
+- **GitHub**：退出旧版，从 [Releases](https://github.com/syoius/MaaYuan/releases) 找到标记为 `desktop-v…` 的 Windows 或 Mac 完整包，解压到**新文件夹**。双击包内的 **MaaYuan 升级助手**（Windows `.exe`，Mac `.app`），选择旧 MaaYuan 的文件夹，再点「开始升级」。成功后从助手点「打开 MaaYuan」，在确认配置正常前保留旧版备份。
+
+  如果 Mac 先提示选择**新包**，请选择刚解压的文件夹；打开助手窗口后，再选择**旧安装**。
+
+GitHub 的图形助手只需使用一次，以后两个来源都从新版内更新。包内已包含 Python 依赖，不需要手动安装。构建和恢复见[桌面整包说明](docs/桌面整包构建.md)。
+
 ### Windows
 
 请下载 `MaaYuan-win-x86_64-vXXX.zip`。
