@@ -329,17 +329,26 @@ def agent():
 
 
 def main():
-    _configure_android_native_binding()
-    if _is_android_runtime():
+    if sys.argv[1:2] == ["--bundled-desktop"]:
+        from desktop_dependencies import DesktopDependencyError, check_agent, check_gui
+
+        root = Path(project_root_dir)
+        try:
+            check_gui(root)
+            logger.info(check_agent(root))
+        except DesktopDependencyError as exc:
+            logger.error(f"{exc} 请重新解压配套的 MaaYuan 桌面整包。")
+            raise SystemExit(1) from None
+    elif _is_android_runtime():
+        _configure_android_native_binding()
         logger.info("检测到 Android P4A runtime，跳过桌面 venv 与在线 pip 安装。")
     else:
         ensure_linux_venv_and_relaunch_if_needed()
+        check_and_install_dependencies()
     logger.info(f"Python解释器: {sys.executable}")
     if sys.platform.startswith("linux"):
         logger.info(f"在虚拟环境 ({VENV_DIR}) 中运行: {_is_running_in_our_venv()}")
 
-    if not _is_android_runtime():
-        check_and_install_dependencies()
     agent()
 
 

@@ -1,3 +1,4 @@
+import argparse
 import os
 import sys
 import platform
@@ -14,7 +15,7 @@ print(os.getcwd())
 # 可以根据需要修改这些值
 PYTHON_VERSION_TARGET = "3.12.10"  # 目标 Python 版本
 # python-build-standalone 的发布标签，需要与 PYTHON_VERSION_TARGET 兼容
-# 前往 https://github.com/indygreg/python-build-standalone/releases 查看最新标签和可用版本
+# 前往 https://github.com/astral-sh/python-build-standalone/releases 查看可用版本
 PYTHON_BUILD_STANDALONE_RELEASE_TAG = "20250409"
 
 DEST_DIR = os.path.join("install", "python")  # Python 安装的目标目录
@@ -29,7 +30,7 @@ def download_file(url, dest_path):
     # 确保目标目录存在
     os.makedirs(os.path.dirname(dest_path), exist_ok=True)
     try:
-        with urllib.request.urlopen(url) as response, open(dest_path, "wb") as out_file:
+        with urllib.request.urlopen(url, timeout=60) as response, open(dest_path, "wb") as out_file:
             shutil.copyfileobj(response, out_file)
         print("下载完成。")
     except urllib.error.HTTPError as e:
@@ -131,7 +132,7 @@ def ensure_pip(python_executable, python_install_dir):
 
 
 # --- 主逻辑 ---
-def main():
+def main() -> bool:
     os_type = platform.system()
     os_arch = (
         platform.machine()
@@ -147,9 +148,10 @@ def main():
         print(f"Python 似乎已存在于 {DEST_DIR} (找到: {python_exe_check})。")
         if ensure_pip(python_exe_check, DEST_DIR):
             print("Python 和 pip 已配置。跳过安装。")
+            return True
         else:
             print("Python 存在但 pip 配置失败。请检查。")
-        return
+            return False
 
     if os.path.exists(DEST_DIR):
         print(f"目标目录 {DEST_DIR} 已存在但 Python 未完全配置，将尝试清理并重新安装。")
@@ -157,7 +159,7 @@ def main():
             shutil.rmtree(DEST_DIR)
         except OSError as e:
             print(f"清理目录 {DEST_DIR} 失败: {e}。请手动删除后重试。")
-            return
+            return False
 
     os.makedirs(DEST_DIR, exist_ok=True)
     print(f"已创建目录: {DEST_DIR}")
@@ -175,7 +177,7 @@ def main():
             extract_zip(zip_filepath, DEST_DIR)
         except Exception as e:
             print(f"Windows Python 下载或解压失败: {e}")
-            return
+            return False
         finally:
             if os.path.exists(zip_filepath):
                 os.remove(zip_filepath)
@@ -198,7 +200,7 @@ def main():
                 pth_file_path = os.path.join(DEST_DIR, found_pth_files[0])
             else:
                 print(f"错误: 未在 {DEST_DIR} 中找到 ._pth 文件。")
-                return
+                return False
 
         print(f"正在修改 ._pth 文件: {pth_file_path}")
         try:
@@ -221,7 +223,7 @@ def main():
             print("._pth 文件修改完成。")
         except Exception as e:
             print(f"修改 ._pth 文件失败: {e}")
-            return
+            return False
         python_executable_final_path = get_python_executable_path(DEST_DIR, os_type)
 
     elif os_type == "Darwin":  # macOS
@@ -232,11 +234,11 @@ def main():
             pbs_arch = "x86_64"
         else:
             print(f"错误: 不支持的 macOS 架构: {os_arch}")
-            return
+            return False
 
         # 文件名格式: cpython-{PYTHON_VERSION}+{RELEASE_TAG_DATE}-{ARCH}-apple-darwin-install_only.tar.gz
         pbs_filename = f"cpython-{PYTHON_VERSION_TARGET}+{PYTHON_BUILD_STANDALONE_RELEASE_TAG}-{pbs_arch}-apple-darwin-install_only.tar.gz"
-        download_url = f"https://github.com/indygreg/python-build-standalone/releases/download/{PYTHON_BUILD_STANDALONE_RELEASE_TAG}/{pbs_filename}"
+        download_url = f"https://github.com/astral-sh/python-build-standalone/releases/download/{PYTHON_BUILD_STANDALONE_RELEASE_TAG}/{pbs_filename}"
         tar_filename = pbs_filename  # 使用原始文件名
         tar_filepath = os.path.join(DEST_DIR, tar_filename)  # 下载到目标目录内
 
@@ -259,12 +261,12 @@ def main():
             else:
                 print(f"错误: 解压后未找到预期的 'python' 子目录于 {temp_extract_dir}")
                 shutil.rmtree(temp_extract_dir)
-                return
+                return False
         except Exception as e:
             print(f"macOS Python 下载或解压失败: {e}")
             if os.path.exists(temp_extract_dir):
                 shutil.rmtree(temp_extract_dir)
-            return
+            return False
         finally:
             if os.path.exists(tar_filepath):
                 os.remove(tar_filepath)
@@ -288,13 +290,13 @@ def main():
         python_executable_final_path = get_python_executable_path(DEST_DIR, os_type)
     else:
         print(f"错误: 不支持的操作系统: {os_type}")
-        return
+        return False
 
     if not python_executable_final_path or not os.path.exists(
         python_executable_final_path
     ):
         print("错误: Python 可执行文件在安装后未找到。")
-        return
+        return False
 
     print(f"Python 环境已初步设置在: {DEST_DIR}")
     print(f"Python 可执行文件: {python_executable_final_path}")
@@ -302,9 +304,15 @@ def main():
     # 安装 pip
     if ensure_pip(python_executable_final_path, DEST_DIR):
         print("嵌入式 Python 环境安装和 pip 配置完成。")
+        return True
     else:
         print("嵌入式 Python 环境安装完成，但 pip 配置失败。")
+        return False
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--desktop", action="store_true", help="use the isolated desktop interpreter directory")
+    if parser.parse_args().desktop:
+        DEST_DIR = os.path.join("install", "python-runtime")
+    sys.exit(0 if main() else 1)

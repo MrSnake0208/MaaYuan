@@ -1,0 +1,10 @@
+# win-x64 / osx-arm64 bundled Agent
+maafw==5.14.3
+loguru
+pandas
+openpyxl
+opencv-python
+pillow
+zhconv
+jsonschema>=4.0
+packaging

@@ -27,6 +27,13 @@ class ReleaseMetadataTest(unittest.TestCase):
         self.assertEqual("false", result["is_prerelease"])
         self.assertEqual("v2.2.1+build.9", result["tag"])
 
+    def test_desktop_release_has_separate_public_tag_but_normal_resource_version(self):
+        result = release_meta.resolve("push", "refs/tags/desktop-v2.4.0-beta.2", "", "")
+        self.assertEqual(
+            {"tag": "v2.4.0-beta.2", "is_release": "true", "is_prerelease": "true", "desktop_release": "true"},
+            result,
+        )
+
     def test_branch_at_a_release_tag_is_still_preview(self):
         for event in ("push", "workflow_dispatch"):
             for ref in ("refs/heads/v5", "refs/heads/v2.2.1"):

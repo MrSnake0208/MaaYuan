@@ -1,0 +1,49 @@
+#!/bin/sh
+
+show_error() {
+    /usr/bin/osascript -e 'on run argv' \
+        -e 'display alert "无法打开 MaaYuan 升级助手" message (item 1 of argv)' \
+        -e 'end run' "$1"
+    exit 1
+}
+
+is_complete_package() {
+    [ -x "$1/MaaYuan" ] && [ -x "$1/python-runtime/bin/python3" ] &&
+        [ -f "$1/interface.json" ] && [ -f "$1/upgrade_desktop.py" ]
+}
+
+package=$(cd "$(/usr/bin/dirname "$0")/../../.." && pwd -P) || exit 1
+if ! is_complete_package "$package"; then
+    # Gatekeeper can launch the app bundle away from the rest of the download.
+    package=$(/usr/bin/osascript <<'APPLESCRIPT'
+try
+    activate
+    return POSIX path of (choose folder with prompt "请选择刚解压的新 MaaYuan 整包文件夹（不是旧安装目录）。")
+on error number -128
+    return ""
+end try
+APPLESCRIPT
+    ) || show_error "无法选择新包。请重新解压完整包，再从 Finder 打开升级助手。"
+    [ -n "$package" ] || exit 0
+    if ! is_complete_package "$package"; then
+        show_error "所选文件夹不是新版完整包。请重新打开升级助手，选择包含 MaaYuan 和 python-runtime 的新文件夹。"
+    fi
+fi
+
+# Finder does not load the shell profile that can locate a user-installed .NET.
+if [ -z "${DOTNET_ROOT_ARM64:-}${DOTNET_ROOT:-}" ]; then
+    for runtime in "$HOME/.dotnet" /opt/homebrew/opt/dotnet/libexec; do
+        set -- "$runtime"/shared/Microsoft.NETCore.App/10.*
+        if [ -x "$runtime/dotnet" ] && [ -d "$1" ]; then
+            export DOTNET_ROOT_ARM64="$runtime"
+            break
+        fi
+    done
+fi
+
+"$package/MaaYuan" --upgrade-assistant
+case "$?" in
+    0) exit 0 ;;
+    131|150) show_error "请为 Apple Silicon 安装 .NET 10 Runtime，然后重新双击升级助手。" ;;
+    *) show_error "升级助手未能启动。请重新解压完整包再试；保留旧安装目录。" ;;
+esac

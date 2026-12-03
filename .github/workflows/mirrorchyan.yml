@@ -2,49 +2,104 @@ name: mirrorchyan
 
 on:
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Resource version (v-prefixed SemVer, without desktop-)"
+        required: true
+        type: string
+      desktop_run_id:
+        description: "install workflow run that produced the two legacy Mirror overlays; omit for Linux"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+  actions: read
 
 jobs:
-  mirrorchyan:
+  desktop:
+    if: inputs.desktop_run_id != ''
     runs-on: macos-latest
+    environment: mirror-desktop
     strategy:
       fail-fast: false
       matrix:
-        os: [win, macos, linux]
-        arch: [aarch64, x86_64]
-        exclude:
-          - os: win
-            arch: aarch64
-          - os: macos
-            arch: x86_64
-
+        include:
+          - { os: win, arch: x86_64 }
+          - { os: macos, arch: aarch64 }
     steps:
+      - name: Require confirmed full, byte-for-byte delivery before uploading
+        env:
+          MODE: ${{ vars.MAAYUAN_MIRROR_DESKTOP_FULL_PASSTHROUGH }}
+        run: |
+          if [ "$MODE" != confirmed ]; then
+            echo "::error::Do not upload this transition in incremental mode. Confirm both MaaYuan desktop platform routes serve the supplied bytes unchanged."
+            exit 1
+          fi
+
+      - uses: actions/checkout@v4
+        with:
+          ref: desktop-${{ inputs.tag }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: mirror-MaaYuan-${{ matrix.os }}-${{ matrix.arch }}
+          path: mirror
+          run-id: ${{ inputs.desktop_run_id }}
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: verify
+        name: Check the exact overlay before upload
+        env:
+          RESOURCE_VERSION: ${{ inputs.tag }}
+          PLATFORM: ${{ matrix.os }}-${{ matrix.arch }}
+        run: >
+          python3 tools/ci/build_mirror_desktop.py "$PLATFORM"
+          "mirror/MaaYuan-Mirror-$PLATFORM-$RESOURCE_VERSION.zip"
+          --version "$RESOURCE_VERSION"
+
       - uses: MirrorChyan/uploading-action@v1
         with:
-          filetype: latest-release
-          filename: ${{ matrix.os == 'win' && format('MaaYuan-{0}-{1}-*.zip', matrix.os, matrix.arch) || format('MaaYuan-{0}-{1}-*.tar.gz', matrix.os, matrix.arch) }}
+          filetype: local
+          filename: mirror/MaaYuan-Mirror-${{ matrix.os }}-${{ matrix.arch }}-${{ steps.verify.outputs.tag }}.zip
+          version_name: ${{ steps.verify.outputs.tag }}
           mirrorchyan_rid: MaaYuan
-
-          owner: syoius
-          repo: MaaYuan
-          github_token: ${{ secrets.GITHUB_TOKEN }}
           upload_token: ${{ secrets.MirrorChyanUploadToken }}
           os: ${{ matrix.os }}
           arch: ${{ matrix.arch }}
 
-  # 仍上传通用资源，兼容老版本
-  mirrorchyan_resource:
+  linux:
+    if: inputs.desktop_run_id == ''
     runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        arch: [aarch64, x86_64]
     steps:
-      - id: uploading
-        uses: MirrorChyan/uploading-action@v1
+      - uses: actions/checkout@v4
+      - id: version
+        name: Verify the published Linux release tag
+        env:
+          RESOURCE_VERSION: ${{ inputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from tools.ci.release_meta import SEMVER_TAG
+          tag = os.environ["RESOURCE_VERSION"]
+          if not SEMVER_TAG.fullmatch(tag):
+              raise SystemExit("Expected the v-prefixed Linux release tag")
+          with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as stream:
+              stream.write(f"tag={tag}\n")
+          PY
+      - uses: MirrorChyan/uploading-action@v1
         with:
           filetype: latest-release
-          filename: "MaaYuan-win-x86_64-*.zip"
-          pick_files: '["resource", "interface.json", "config", "agent"]'
-          exclude_files: '["*model/ocr/**"]'
+          filename: MaaYuan-linux-${{ matrix.arch }}-*.tar.gz
+          tag: ${{ steps.version.outputs.tag }}
           mirrorchyan_rid: MaaYuan
-
           owner: syoius
           repo: MaaYuan
           github_token: ${{ secrets.GITHUB_TOKEN }}
           upload_token: ${{ secrets.MirrorChyanUploadToken }}
+          os: linux
+          arch: ${{ matrix.arch }}

@@ -19,7 +19,7 @@ SEMVER_TAG = re.compile(
 def release_tag(event: str, ref: str) -> str | None:
     if event not in {"push", "workflow_dispatch"} or not ref.startswith("refs/tags/"):
         return None
-    tag = ref.removeprefix("refs/tags/")
+    tag = ref.removeprefix("refs/tags/").removeprefix("desktop-")
     if SEMVER_TAG.fullmatch(tag) is None:
         raise ValueError(f"Release tags must be v-prefixed SemVer: {tag!r}")
     return tag
@@ -39,11 +39,14 @@ def preview_version(description: str, short_sha: str) -> str:
 def resolve(event: str, ref: str, description: str, short_sha: str) -> dict[str, str]:
     tag = release_tag(event, ref)
     if tag is not None:
-        return {
+        values = {
             "tag": tag,
             "is_release": "true",
             "is_prerelease": str(SEMVER_TAG.fullmatch(tag)["prerelease"] is not None).lower(),
         }
+        if ref.startswith("refs/tags/desktop-"):
+            values["desktop_release"] = "true"
+        return values
     return {"tag": preview_version(description, short_sha), "is_release": "false", "is_prerelease": "false"}
 
 

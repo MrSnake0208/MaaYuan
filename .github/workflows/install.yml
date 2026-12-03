@@ -4,6 +4,7 @@ on:
   push:
     tags:
       - "v*"
+      - "desktop-v*"
     branches:
       - "**"
     paths:
@@ -24,9 +25,17 @@ on:
       - "requirements*.txt"
       - "**.py"
   workflow_dispatch:
+    inputs:
+      gui_tag:
+        description: "Compatible syoius/MFAAvalonia release tag for win-x64 and osx-arm64"
+        type: string
+        required: false
 
 permissions:
   contents: read
+
+env:
+  LEGACY_MIRROR_VERSION: v2.4.0-beta.1
 
 jobs:
   meta:
@@ -43,6 +52,7 @@ jobs:
       tag: ${{ steps.set_tag.outputs.tag }}
       is_release: ${{ steps.set_tag.outputs.is_release }}
       is_prerelease: ${{ steps.set_tag.outputs.is_prerelease }}
+      desktop_release: ${{ steps.set_tag.outputs.desktop_release }}
 
   windows:
     needs: meta
@@ -57,40 +67,65 @@ jobs:
         with:
           submodules: true
 
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
       - name: Setup Embed Python on Windows
         shell: bash
-        run: |
-          python tools/ci/setup_embed_python.py
-
-      - name: Install
-        shell: bash
-        run: |
-          ./install/python/python.exe ./install4release.py ${{ needs.meta.outputs.tag }}
+        run: python tools/ci/setup_embed_python.py --desktop
 
       - name: Download MFAAvalonia
         id: download_mfa
         uses: robinraju/release-downloader@v1
         with:
           repository: syoius/MFAAvalonia
-          fileName: "MFAAvalonia-*-win-x64*"
-          latest: true
+          fileName: "MFAAvalonia-*-win-x64.zip"
+          tag: ${{ inputs.gui_tag || vars.MFA_GUI_RELEASE_TAG }}
+          latest: ${{ (inputs.gui_tag || vars.MFA_GUI_RELEASE_TAG) == '' }}
           out-file-path: "MFAAvalonia"
           extract: true
 
-      - name: Install MFAAvalonia
+      - name: Assemble and validate the Windows bundle
         shell: bash
+        env:
+          RESOURCE_VERSION: ${{ needs.meta.outputs.tag }}
         run: |
           rm -rf MFAAvalonia/resource/base/model
           find MFAAvalonia -name "MFAAvalonia-*.zip" -type f -delete
           cp -r MFAAvalonia/* install
+          ./install/python-runtime/python.exe -I -B -Xutf8 ./install4release.py "$RESOURCE_VERSION" --desktop
 
       - uses: actions/upload-artifact@v4
         with:
           name: MaaYuan-win-${{ matrix.arch }}
           path: "install"
 
+      - name: Build the separate legacy Mirror overlay
+        if: needs.meta.outputs.desktop_release == 'true' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          RESOURCE_VERSION: ${{ needs.meta.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          baseline="MaaYuan-win-x86_64-$LEGACY_MIRROR_VERSION.zip"
+          gh release download "$LEGACY_MIRROR_VERSION" --repo syoius/MaaYuan --pattern "$baseline" --dir mirror-baseline
+          mkdir mirror-compat
+          ./install/python-runtime/python.exe -I -B -Xutf8 tools/ci/build_mirror_desktop.py win-x86_64 \
+            "mirror-compat/MaaYuan-Mirror-win-x86_64-$RESOURCE_VERSION.zip" --version "$RESOURCE_VERSION" \
+            --install install --baseline "mirror-baseline/$baseline"
+
+      - uses: actions/upload-artifact@v4
+        if: needs.meta.outputs.desktop_release == 'true' || github.event_name == 'workflow_dispatch'
+        with:
+          name: mirror-MaaYuan-win-${{ matrix.arch }}
+          path: mirror-compat/*.zip
+          if-no-files-found: error
+          compression-level: 0
+
   linux:
     needs: meta
+    if: needs.meta.outputs.desktop_release != 'true'
     runs-on: ubuntu-latest
     strategy:
       matrix:
@@ -142,51 +177,71 @@ jobs:
         with:
           submodules: true
 
+      - uses: actions/setup-dotnet@v5
+        with:
+          dotnet-version: '10.0.x'
+
       - name: Setup Embed Python on macOS
         shell: bash
-        run: |
-          python3 tools/ci/setup_embed_python.py
-          EMBED_PYTHON_PATH="./install/python/bin/python3"
-          if [ -f "$EMBED_PYTHON_PATH" ]; then
-            echo "Setting execute permission for $EMBED_PYTHON_PATH"
-            chmod +x "$EMBED_PYTHON_PATH"
-          else
-            echo "Warning: Embedded Python executable not found at $EMBED_PYTHON_PATH. Skipping chmod."
-          fi
-
-      - name: Install on macOS
-        shell: bash
-        run: |
-          PYTHON_EXECUTABLE="./install/python/bin/python3"
-          echo "Using Python executable: $PYTHON_EXECUTABLE for macOS (${{ matrix.arch }})"
-          $PYTHON_EXECUTABLE ./install4release.py ${{ needs.meta.outputs.tag }}
+        run: python3 tools/ci/setup_embed_python.py --desktop
 
       - name: Download MFAAvalonia for macOS
         id: download_mfa
         uses: robinraju/release-downloader@v1
         with:
           repository: syoius/MFAAvalonia
-          fileName: "MFAAvalonia-*-osx-arm64*"
-          latest: true
+          fileName: "MFAAvalonia-*-osx-arm64.zip"
+          tag: ${{ inputs.gui_tag || vars.MFA_GUI_RELEASE_TAG }}
+          latest: ${{ (inputs.gui_tag || vars.MFA_GUI_RELEASE_TAG) == '' }}
           out-file-path: "MFAAvalonia"
           extract: true
 
-      - name: Install MFAAvalonia
+      - name: Assemble and validate the Mac bundle
         shell: bash
+        env:
+          RESOURCE_VERSION: ${{ needs.meta.outputs.tag }}
         run: |
           rm -rf MFAAvalonia/resource/base/model
           find MFAAvalonia -name "MFAAvalonia-*.zip" -type f -delete
           cp -r MFAAvalonia/* install
-          cp ./MFAUpdater install
+          chmod +x install/MaaYuan
+          ./install/python-runtime/bin/python3 -I -B ./install4release.py "$RESOURCE_VERSION" --desktop
+          # The desktop archive reader can expose PAX metadata as files in the installed pipeline.
+          COPYFILE_DISABLE=1 tar --format=ustar -czf "MaaYuan-macos-${{ matrix.arch }}-$RESOURCE_VERSION.tar.gz" -C install .
 
       - uses: actions/upload-artifact@v4
         with:
           name: MaaYuan-macos-${{ matrix.arch }}
-          path: "install"
+          path: "MaaYuan-macos-*.tar.gz"
+          if-no-files-found: error
+          compression-level: 0
+
+      - name: Build the separate legacy Mirror overlay
+        if: needs.meta.outputs.desktop_release == 'true' || github.event_name == 'workflow_dispatch'
+        shell: bash
+        env:
+          RESOURCE_VERSION: ${{ needs.meta.outputs.tag }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          baseline="MaaYuan-macos-aarch64-$LEGACY_MIRROR_VERSION.tar.gz"
+          gh release download "$LEGACY_MIRROR_VERSION" --repo syoius/MaaYuan --pattern "$baseline" --dir mirror-baseline
+          mkdir mirror-compat
+          ./install/python-runtime/bin/python3 -I -B tools/ci/build_mirror_desktop.py macos-aarch64 \
+            "mirror-compat/MaaYuan-Mirror-macos-aarch64-$RESOURCE_VERSION.zip" --version "$RESOURCE_VERSION" \
+            --install install --baseline "mirror-baseline/$baseline"
+
+      - uses: actions/upload-artifact@v4
+        if: needs.meta.outputs.desktop_release == 'true' || github.event_name == 'workflow_dispatch'
+        with:
+          name: mirror-MaaYuan-macos-${{ matrix.arch }}
+          path: mirror-compat/*.zip
+          if-no-files-found: error
+          compression-level: 0
 
   build-android:
     name: Build Android (MaaFwApp arm64)
     needs: meta
+    if: needs.meta.outputs.desktop_release != 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     concurrency:
@@ -379,7 +434,13 @@ jobs:
 
 
   release:
-    if: ${{ needs.meta.outputs.is_release == 'true' }}
+    # Old desktop clients can select *any* asset on an ordinary v* release, even a Linux or Android file.
+    if: >-
+      ${{ !cancelled() && needs.meta.outputs.is_release == 'true' &&
+        needs.windows.result == 'success' && needs.macos.result == 'success' &&
+        (needs.meta.outputs.desktop_release == 'true' ||
+          (vars.MAAYUAN_LEGACY_FEED_SAFE == 'confirmed' &&
+           needs.linux.result == 'success' && needs.build-android.result == 'success')) }}
     needs: [meta, windows, linux, macos, build-android]
     runs-on: ubuntu-latest
     permissions:
@@ -398,6 +459,9 @@ jobs:
             if compgen -G "$f/*.apk" > /dev/null; then
               mv "$f"/*.apk "$f"/*.apk.sha256 .
               rm -rf "$f"
+            elif [[ "$f" == MaaYuan-macos-* ]]; then
+              mv "$f"/MaaYuan-macos-*.tar.gz .
+              rmdir "$f"
             elif [[ $f == *"win"* ]]; then
               (cd $f && zip -r ../$f-${{ needs.meta.outputs.tag }}.zip .)
             else
@@ -443,15 +507,16 @@ jobs:
       - uses: softprops/action-gh-release@v2
         with:
           files: assets/*
-          tag_name: ${{ needs.meta.outputs.tag }}
+          tag_name: ${{ github.ref_name }}
           generate_release_notes: true
-          prerelease: false
+          prerelease: ${{ needs.meta.outputs.desktop_release == 'true' && needs.meta.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.meta.outputs.desktop_release == 'true' && 'false' || 'legacy' }}
 
       - name: Trigger Downstream Workflows
-        if: success()
+        if: success() && needs.meta.outputs.desktop_release != 'true'
         run: |
           echo "Triggering MirrorChyan workflows..."
-          gh workflow run --repo $GITHUB_REPOSITORY mirrorchyan
-          gh workflow run --repo $GITHUB_REPOSITORY mirrorchyan_release_note
+          gh workflow run --repo "$GITHUB_REPOSITORY" mirrorchyan -f tag="$GITHUB_REF_NAME"
+          gh workflow run --repo "$GITHUB_REPOSITORY" mirrorchyan_release_note
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
