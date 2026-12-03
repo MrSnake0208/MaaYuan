@@ -1026,6 +1026,7 @@ class AgentInfoCollectorParsingTests(unittest.TestCase):
                 "upload": False,
                 "commit": True,
                 "output": "MyOperators.json",
+                "min_rarity": 3,
             },
         )
 
