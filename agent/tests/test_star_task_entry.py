@@ -34,9 +34,9 @@ class TaskEntryTests(unittest.TestCase):
         current=json.loads((ROOT/'assets/interface.json').read_text(encoding='utf-8'))
         cases=current['option']['百宝箱-模式']['cases']
         self.assertEqual([c['name'] for c in cases],['剧情速读','密探赠礼薅五铢钱','使用兑换码','采集密探信息','自动识别背包','星石背包整理'])
-        self.assertEqual(cases[-1]['option'], ['只扫描橙星', '星石识别诊断'])
+        self.assertEqual(cases[-1]['option'], ['星石扫描范围', '星石识别诊断'])
         self.assertEqual(cases[-1]['pipeline_override'], {'百宝箱启动': {'next': ['星石采集启动']}})
-        scan_range = current['option']['只扫描橙星']
+        scan_range = current['option']['星石扫描范围']
         self.assertEqual(scan_range['label'], '扫描范围')
         self.assertEqual(scan_range['type'], 'select')
         self.assertIn('整体替换 YuanHub 当前背包', scan_range['description'])
